@@ -10,6 +10,7 @@
 {% else %}
 <div class="meta-row">
   <div class="meta-item">Goal: <strong><span class="badge badge-{{ state.goal }}">{{ state.goal }}</span></strong></div>
+  <div class="meta-item">Schedule: <strong>{{ "Push/Pull/Legs" if state.schedule_type == "ppl" else "Upper/Lower" }}</strong></div>
   <div class="meta-item">Training days: <strong>{{ state.training_days_per_week }}/week</strong></div>
   <div class="meta-item">Week: <strong>{{ state.current_week }}</strong></div>
   {% if state.is_cold_start %}<span class="badge badge-draft">calibration</span>{% endif %}
@@ -18,6 +19,17 @@
 <div class="card" style="margin-bottom:1.5rem;">
   <div class="card-header">Generate This Week</div>
   <form method="post" action="/generate" id="gen-form">
+    {% if profiles %}
+    <div class="form-group">
+      <label class="form-label">Exercise profile</label>
+      <select name="profile_id" class="form-select" required>
+        <option value="" disabled selected>Which profile are you generating for?</option>
+        {% for p in profiles %}
+        <option value="{{ p.id }}">{{ p.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    {% endif %}
     <div class="form-group">
       <label class="form-label">Notes / overrides (optional)</label>
       <textarea name="notes" class="form-textarea" placeholder="e.g. left shoulder still cranky, skip incline this week / only 4 days available"></textarea>
@@ -29,17 +41,52 @@
   </form>
 </div>
 
-{% if plan %}
-<div class="section-title">Latest Plan</div>
-<div class="card">
-  <div class="meta-row">
-    <span class="badge badge-{{ plan.status }}">{{ plan.status }}</span>
-    <span class="meta-item">Week {{ plan.week_number }}</span>
-    <span class="meta-item">{{ plan.start_date }}</span>
-    <span class="badge badge-{{ plan.goal }}">{{ plan.goal }}</span>
-  </div>
-  <a href="/plan/{{ plan.id }}" class="btn btn-ghost" style="margin-top:0.5rem;">View & Edit →</a>
+<div class="loading-overlay" id="gen-loading-overlay">
+  <div class="spinner-lg"></div>
+  <p class="loading-message" id="gen-loading-message">Syncing last week's Hevy history…</p>
 </div>
+<script>
+  (function () {
+    var form = document.getElementById('gen-form');
+    var overlay = document.getElementById('gen-loading-overlay');
+    var msgEl = document.getElementById('gen-loading-message');
+    var messages = [
+      "Syncing last week's Hevy history…",
+      "Evaluating each lift — reps, sets, deloads…",
+      "Selecting this week's exercises…",
+      "Assigning working weights…",
+      "Writing your trainer notes…",
+      "Almost done — putting the week together…",
+    ];
+    form.addEventListener('submit', function () {
+      overlay.style.display = 'flex';
+      var i = 0;
+      msgEl.textContent = messages[0];
+      setInterval(function () {
+        i = (i + 1) % messages.length;
+        msgEl.textContent = messages[i];
+      }, 2200);
+      var btn = form.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+    });
+  })();
+</script>
+
+{% if all_plans %}
+<div class="section-title">Plans</div>
+{% for p in all_plans %}
+<div class="card" style="margin-bottom:0.75rem;">
+  <div class="meta-row">
+    <span class="badge badge-{{ p.status }}">{{ p.status }}</span>
+    <span class="meta-item">Week {{ p.week_number }}</span>
+    <span class="meta-item">{{ p.start_date }}</span>
+    <span class="badge badge-{{ p.goal }}">{{ p.goal }}</span>
+    <a href="/plan/{{ p.id }}" class="btn btn-ghost" style="margin-left:auto;">
+      {% if loop.first and p.status == "draft" %}View & Edit →{% else %}View →{% endif %}
+    </a>
+  </div>
+</div>
+{% endfor %}
 {% endif %}
 {% endif %}
 

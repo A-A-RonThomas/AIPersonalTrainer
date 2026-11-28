@@ -48,8 +48,19 @@
         </tr>
       </thead>
       <tbody>
+      {% set ns = namespace(prev_ss=none) %}
       {% for ex in day.exercises %}
-        <tr>
+        {# Insert superset group header when a new superset starts #}
+        {% if ex.superset_id is not none and ex.superset_id != ns.prev_ss %}
+        <tr class="superset-header">
+          <td colspan="4">Superset {{ ex.superset_id }}</td>
+        </tr>
+        {% elif ex.superset_id is none and ns.prev_ss is not none %}
+        <tr class="superset-header">
+          <td colspan="4">Solo</td>
+        </tr>
+        {% endif %}
+        <tr{% if ex.superset_id is not none %} class="superset-row"{% endif %}>
           <td>
             <div class="exercise-name">{{ ex.name }}</div>
             <div class="slot-label">{{ ex.slot }}</div>
@@ -64,9 +75,9 @@
           </td>
           <td>
             {% if ex._progression is defined %}
-              {% if ex._progression.action == "progress" %}
+              {% if ex._progression.action in ("progress_reps", "add_set", "progress_load") %}
                 <span class="diff-up" title="{{ ex._progression.reason }}">▲</span>
-              {% elif ex._progression.action in ("deload", "stall_deload") %}
+              {% elif ex._progression.action in ("deload", "transition") %}
                 <span class="diff-down" title="{{ ex._progression.reason }}">▼</span>
               {% else %}
                 <span class="diff-hold" title="{{ ex._progression.reason }}">—</span>
@@ -74,6 +85,7 @@
             {% endif %}
           </td>
         </tr>
+        {% set ns.prev_ss = ex.superset_id %}
       {% endfor %}
       </tbody>
     </table>
@@ -82,12 +94,18 @@
 {% endfor %}
 </div>
 
-{# Chat + approve panel #}
-{% if plan.status == "draft" %}
+{# Chat + action panel #}
 <div style="margin-top:2rem; display:grid; grid-template-columns:1fr 1fr; gap:1.5rem; align-items:start;">
 
   <div class="card">
-    <div class="card-header">Edit via chat</div>
+    <div class="card-header">
+      {% if plan.status == "approved" %}Mid-week tweaks{% else %}Edit via chat{% endif %}
+    </div>
+    {% if plan.status == "approved" %}
+    <p style="color:#888; font-size:0.82rem; margin-bottom:0.75rem;">
+      Changes will be pushed to Hevy immediately.
+    </p>
+    {% endif %}
     <div class="chat-log" id="chat-log">
       {% for msg in messages %}
         <div class="chat-msg chat-msg-{{ msg.role }}">{{ msg.content }}</div>
@@ -103,7 +121,7 @@
       <input
         name="message"
         class="chat-input"
-        placeholder="swap barbell rows — shoulder's cranky…"
+        placeholder="{% if plan.status == 'approved' %}swap incline press — shoulder's flaring up…{% else %}swap barbell rows — shoulder's cranky…{% endif %}"
         autocomplete="off"
         id="chat-input"
       />
@@ -123,6 +141,7 @@
   </div>
 
   <div class="card">
+    {% if plan.status == "draft" %}
     <div class="card-header">Approve & push to Hevy</div>
     <p style="color:#888; font-size:0.85rem; margin-bottom:1rem;">
       Review the plan above. Once approved, it will be pushed to Hevy as a routine.
@@ -132,13 +151,13 @@
           onsubmit="return confirm('Push this plan to Hevy?')">
       <button type="submit" class="btn btn-success">Approve & Push to Hevy</button>
     </form>
+    {% else %}
+    <div class="card-header">Status</div>
+    <p style="color:#81c784; margin-bottom:0.5rem;">Approved and pushed to Hevy.</p>
+    <p style="color:#555; font-size:0.82rem;">{{ plan.approved_at }}</p>
+    {% endif %}
   </div>
 
 </div>
-{% else %}
-<div class="card" style="margin-top:1.5rem;">
-  <p style="color:#81c784;">Plan approved and pushed to Hevy on {{ plan.approved_at }}.</p>
-</div>
-{% endif %}
 
 {% endblock %}

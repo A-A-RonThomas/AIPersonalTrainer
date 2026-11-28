@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% block title %}Exercises{% endblock %}
+{% block content %}
+
+<div class="section-title">Exercise Library</div>
+<p style="color:#888; font-size:0.85rem; margin-bottom:1.25rem;">
+  Uncheck anything you don't want programmed — no equipment for it, don't like it, whatever.
+  Unchecked exercises are skipped during weekly generation and chat swaps; they're never deleted,
+  and any exercise you've already logged in Hevy still counts toward history either way.
+</p>
+
+<div class="card" style="margin-bottom:1rem;">
+  <div class="card-header">Equipment legend</div>
+  <div style="display:flex; flex-wrap:wrap; gap:0.5rem;">
+    {% for eq in equipment_present %}
+    <span class="badge eq-{{ eq }}">{{ equipment_labels.get(eq, eq.replace("_", " ").title()) }}</span>
+    {% endfor %}
+  </div>
+</div>
+
+<div class="card" style="margin-bottom:1rem;">
+  <div class="card-header">Profiles</div>
+  <p style="color:#888; font-size:0.82rem; margin-bottom:0.75rem;">
+    A profile is a named snapshot of which exercises are checked below — e.g. one per person.
+    Loading a profile overwrites the checkboxes (and what generation uses) with that snapshot.
+  </p>
+  {% if profiles %}
+  <div style="display:flex; flex-direction:column; gap:0.5rem;">
+    {% for p in profiles %}
+    <div style="display:flex; align-items:center; gap:0.75rem;">
+      <span style="flex:1; font-size:0.9rem;">{{ p.name }}</span>
+      <span style="font-size:0.75rem; color:#666;">{{ p.enabled_template_ids | length }} enabled</span>
+      <form method="post" action="/exercises/profiles/{{ p.id }}/load" style="margin:0;">
+        <button type="submit" class="btn btn-ghost" style="font-size:0.78rem; padding:0.3rem 0.6rem;">Load</button>
+      </form>
+      <form method="post" action="/exercises/profiles/{{ p.id }}/delete" style="margin:0;" onsubmit="return confirm('Delete profile &quot;{{ p.name }}&quot;?')">
+        <button type="submit" class="btn btn-ghost" style="font-size:0.78rem; padding:0.3rem 0.6rem; color:#e57373;">Delete</button>
+      </form>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p style="color:#555; font-size:0.85rem;">No profiles saved yet — check/uncheck below, then save with a name.</p>
+  {% endif %}
+</div>
+
+<form method="post" action="/exercises">
+  <div style="margin-bottom:0.5rem; display:flex; flex-wrap:wrap; gap:0.75rem; align-items:center;">
+    <button type="submit" class="btn btn-primary">Save</button>
+    <button type="button" class="btn btn-ghost" onclick="document.querySelectorAll('.ex-checkbox').forEach(function(c){c.checked=true;})">Check all</button>
+    <button type="button" class="btn btn-ghost" onclick="document.querySelectorAll('.ex-checkbox').forEach(function(c){c.checked=false;})">Uncheck all</button>
+    <span style="flex:1;"></span>
+    <input type="text" name="profile_name" class="form-input" placeholder="Save as profile named…" style="width:220px;" />
+  </div>
+  <div style="margin-bottom:1.25rem; display:flex; flex-wrap:wrap; gap:1rem; align-items:center;">
+    <span style="font-size:0.8rem; color:#888;">By equipment:</span>
+    {% for eq in equipment_present %}
+    <span style="display:inline-flex; gap:0.35rem; align-items:center;">
+      <span style="font-size:0.78rem; color:#aaa;">{{ equipment_labels.get(eq, eq.replace("_", " ").title()) }}</span>
+      <button
+        type="button"
+        class="btn btn-ghost"
+        style="font-size:0.78rem; padding:0.3rem 0.6rem;"
+        onclick="document.querySelectorAll('.ex-checkbox[data-equipment=&quot;{{ eq }}&quot;]').forEach(function(c){c.checked=true;})"
+      >Check all</button>
+      <button
+        type="button"
+        class="btn btn-ghost"
+        style="font-size:0.78rem; padding:0.3rem 0.6rem;"
+        onclick="document.querySelectorAll('.ex-checkbox[data-equipment=&quot;{{ eq }}&quot;]').forEach(function(c){c.checked=false;})"
+      >Uncheck all</button>
+    </span>
+    {% endfor %}
+  </div>
+
+  {% for slot, exs in by_slot.items() %}
+  <div class="card">
+    <div class="card-header">{{ slot_labels.get(slot, slot.replace("_", " ").title()) }}</div>
+    <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(240px, 1fr)); gap:0.5rem 1rem;">
+      {% for ex in exs %}
+      {% set eq = ex.equipment or "other" %}
+      <label style="display:flex; align-items:center; gap:0.5rem; font-size:0.88rem; cursor:pointer;">
+        <input
+          class="ex-checkbox"
+          type="checkbox"
+          name="enabled"
+          value="{{ ex.template_id }}"
+          data-equipment="{{ eq }}"
+          {% if ex.enabled %}checked{% endif %}
+        />
+        <span class="badge eq-{{ eq }}" style="font-size:0.68rem; padding:0.1em 0.45em;">{{ equipment_labels.get(eq, eq.replace("_", " ").title()) }}</span>
+        {{ ex.name }}
+      </label>
+      {% endfor %}
+    </div>
+  </div>
+  {% endfor %}
+
+  {% if not by_slot %}
+  <div class="card">
+    <p style="color:#888; font-size:0.85rem;">
+      No exercises classified yet — run Cold Start on the <a href="/setup">Setup page</a> first.
+    </p>
+  </div>
+  {% endif %}
+
+  <button type="submit" class="btn btn-primary" style="margin-top:1rem;">Save</button>
+</form>
+
+{% endblock %}

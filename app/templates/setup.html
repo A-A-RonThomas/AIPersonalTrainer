@@ -9,14 +9,22 @@
     <div class="form-group">
       <label class="form-label">Goal</label>
       <select name="goal" class="form-select">
-        <option value="preserve" {% if state and state.goal == "preserve" %}selected{% endif %}>Preserve muscle (cut)</option>
-        <option value="build" {% if state and state.goal == "build" %}selected{% endif %}>Build muscle (bulk / maintenance)</option>
+        <option value="endurance" {% if not state or state.goal == "endurance" %}selected{% endif %}>Endurance (light weight, high rep)</option>
+        <option value="strength" {% if state and state.goal == "strength" %}selected{% endif %}>Strength (high weight, low rep)</option>
+        <option value="hypertrophy" {% if state and state.goal == "hypertrophy" %}selected{% endif %}>Hypertrophy (progressive overload, 6-12 reps x 3 sets)</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label class="form-label">Schedule type</label>
+      <select name="schedule_type" class="form-select">
+        <option value="upper_lower" {% if not state or state.schedule_type == "upper_lower" %}selected{% endif %}>Upper / Lower</option>
+        <option value="ppl" {% if state and state.schedule_type == "ppl" %}selected{% endif %}>Push / Pull / Legs</option>
       </select>
     </div>
     <div class="form-group">
       <label class="form-label">Training days per week</label>
       <select name="training_days" class="form-select">
-        {% for n in [3, 4, 5, 6] %}
+        {% for n in [3, 4, 6] %}
         <option value="{{ n }}" {% if state and state.training_days_per_week == n %}selected{% endif %}>{{ n }} days</option>
         {% endfor %}
       </select>

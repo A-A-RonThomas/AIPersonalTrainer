@@ -36,15 +36,29 @@ async def setup_form(
 @router.post("/setup")
 async def setup_save(request: Request, db: Session = Depends(get_db)):
     form = await request.form()
-    goal = form.get("goal", "preserve")
+    goal = form.get("goal", "endurance")
+    if goal not in ("endurance", "strength", "hypertrophy"):
+        goal = "endurance"
+    schedule_type = form.get("schedule_type", "upper_lower")
+    if schedule_type not in ("upper_lower", "ppl"):
+        schedule_type = "upper_lower"
     training_days = int(form.get("training_days", 4))
+    if training_days not in (3, 4, 6):
+        training_days = 4
 
     state = db.query(ProgramState).first()
     if state:
         state.goal = goal
+        state.schedule_type = schedule_type
         state.training_days_per_week = training_days
     else:
-        state = ProgramState(goal=goal, training_days_per_week=training_days, current_week=1, is_cold_start=True)
+        state = ProgramState(
+            goal=goal,
+            schedule_type=schedule_type,
+            training_days_per_week=training_days,
+            current_week=1,
+            is_cold_start=True,
+        )
         db.add(state)
     db.commit()
     return RedirectResponse(url="/", status_code=303)
@@ -83,6 +97,7 @@ async def cold_start(request: Request, db: Session = Depends(get_db)):
             primary_muscle=tmpl.get("primary_muscle_group"),
             secondary_muscles=tmpl.get("secondary_muscle_groups") or [],
             category=tmpl.get("category"),
+            equipment=tmpl.get("equipment"),
         )
 
         if existing:
@@ -109,7 +124,7 @@ async def cold_start(request: Request, db: Session = Depends(get_db)):
         for ex in workout.get("exercises", []):
             template_id = ex.get("exercise_template_id", "")
             slot = template_slot_map.get(template_id)
-            if not slot:
+            if not slot or slot == "running":
                 continue
 
             sets_data = [

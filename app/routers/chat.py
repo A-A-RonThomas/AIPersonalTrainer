@@ -6,8 +6,11 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.claude_layer.trainer import chat_edit
+from app.config import settings
 from app.database import get_db
+from app.hevy.adapter import HevyClient
 from app.models import ChatMessage, ExerciseTemplate, WeeklyPlan
+from app.routers.plan import _assign_superset_ids, _fix_day_rearrangement
 from app.templating import templates
 
 router = APIRouter()
@@ -28,26 +31,37 @@ async def chat(plan_id: int, request: Request, db: Session = Depends(get_db)):
     plan = db.query(WeeklyPlan).filter(WeeklyPlan.id == plan_id).first()
     if not plan:
         raise HTTPException(status_code=404)
-    if plan.status == "approved":
-        raise HTTPException(status_code=400, detail="Plan is already approved — cannot edit.")
 
     form = await request.form()
     user_message = form.get("message", "").strip()
     if not user_message:
         raise HTTPException(status_code=400, detail="Empty message")
 
-    # Build name→template_id lookup and slot_exercises for Claude
-    db_templates = db.query(ExerciseTemplate).all()
+    # Restrict to slots actually used by this plan's day types — Claude can only ever
+    # swap within a slot that's already on the week, so there's no reason to hand it
+    # (or round-trip through) the entire Hevy exercise library. This also keeps
+    # name→template_id unambiguous (duplicate exercise names in unrelated slots can't collide).
+    from app.engine.skeleton import DAY_TYPE_SLOTS
+
+    present_types = {d["type"] for d in plan.plan_json.get("days", []) if d["type"] in DAY_TYPE_SLOTS}
+    relevant_slots = {s.key for t in present_types for s in DAY_TYPE_SLOTS[t]}
+
+    db_templates = db.query(ExerciseTemplate).filter(
+        ExerciseTemplate.slot.in_(relevant_slots),
+        ExerciseTemplate.enabled.is_(True),
+    ).all()
     name_to_id = {t.name: t.template_id for t in db_templates}
     slot_exercises: dict[str, list[dict]] = {}
     for t in db_templates:
         slot_exercises.setdefault(t.slot, []).append({"name": t.name, "template_id": t.template_id})
 
+    original_plan = dict(plan.plan_json)
     prior = [{"role": m.role, "content": m.content} for m in plan.chat_messages]
     updated_plan, assistant_reply = chat_edit(plan.plan_json, prior, user_message, slot_exercises)
 
-    # Ensure exercise_template_id is correct after any swap
     updated_plan = _resolve_template_ids(updated_plan, name_to_id)
+    updated_plan = _fix_day_rearrangement(original_plan, updated_plan)
+    updated_plan = _assign_superset_ids(updated_plan)
 
     db.add(ChatMessage(plan_id=plan_id, role="user", content=user_message))
     db.add(ChatMessage(plan_id=plan_id, role="assistant", content=assistant_reply))
@@ -57,6 +71,10 @@ async def chat(plan_id: int, request: Request, db: Session = Depends(get_db)):
 
     db.commit()
     db.refresh(plan)
+
+    if plan.status == "approved":
+        hevy = HevyClient(settings.hevy_api_key)
+        hevy.push_plan(plan.plan_json, routine_ids=plan.plan_json.get("hevy_routine_ids", {}))
 
     return templates.TemplateResponse(request, "week.html", {
         "plan": plan,

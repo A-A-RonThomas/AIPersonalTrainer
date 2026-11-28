@@ -35,7 +35,9 @@
 
 {% if chart_data.labels %}
 <div class="card" style="padding: 1.5rem;">
-  <canvas id="weightChart" height="120"></canvas>
+  <div style="position: relative; height: 280px;">
+    <canvas id="weightChart"></canvas>
+  </div>
 </div>
 
 <div class="card">
@@ -54,8 +56,8 @@
         <input type="number" id="goalRate" step="0.1" placeholder="-2.0" value="-2" style="width:100px; background:#1a1a1a; border:1px solid #333; color:#ccc; padding:0.4rem 0.6rem; border-radius:4px; font-size:0.9rem;">
       </label>
       <div style="display:flex; gap:0.75rem;">
-        <button onclick="applyGoalLine()" style="background:#4a90d9; color:#fff; border:none; padding:0.4rem 1rem; border-radius:4px; cursor:pointer; font-size:0.9rem;">Apply</button>
-        <button onclick="clearGoalLine()" style="background:#333; color:#aaa; border:none; padding:0.4rem 1rem; border-radius:4px; cursor:pointer; font-size:0.9rem;">Clear</button>
+        <button onclick="applyGoalLine()" type="button" style="background:#4a90d9; color:#fff; border:none; padding:0.4rem 1rem; border-radius:4px; cursor:pointer; font-size:0.9rem;">Apply</button>
+        <button onclick="clearGoalLine()" type="button" style="background:#333; color:#aaa; border:none; padding:0.4rem 1rem; border-radius:4px; cursor:pointer; font-size:0.9rem;">Clear</button>
       </div>
     </div>
     <p style="color:#555; font-size:0.78rem; margin-top:0.75rem;">Negative rate = weight loss. Line starts from your logged weight on the start date.</p>
@@ -100,7 +102,7 @@
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 <script>
   const data = {{ chart_data | tojson }};
-  const GOAL_KEY = 'weightGoalLine';
+  const savedGoalLine = {{ goal_line | tojson }};
 
   const goalDataset = {
     label: 'Goal (lbs)',
@@ -148,6 +150,7 @@
     },
     options: {
       responsive: true,
+      maintainAspectRatio: false,
       interaction: { mode: 'index', intersect: false },
       plugins: {
         legend: {
@@ -180,7 +183,6 @@
   });
 
   function computeGoalData(startDate, rateLbsPerWeek) {
-    // Find anchor weight: latest entry on or before startDate
     let anchorWeight = null;
     let anchorDate = null;
     for (let i = 0; i < data.labels.length; i++) {
@@ -201,6 +203,12 @@
     });
   }
 
+  function postGoalLine(body) {
+    const form = new FormData();
+    for (const [k, v] of Object.entries(body)) form.append(k, v);
+    fetch('/weight/goal-line', { method: 'POST', body: form });
+  }
+
   function applyGoalLine() {
     const startDate = document.getElementById('goalStartDate').value;
     const rate = parseFloat(document.getElementById('goalRate').value);
@@ -208,13 +216,12 @@
       alert('Enter both a start date and a rate (lbs/week).');
       return;
     }
-
-    localStorage.setItem(GOAL_KEY, JSON.stringify({ startDate, rate }));
+    postGoalLine({ action: 'apply', startDate, rate });
     renderGoalLine(startDate, rate);
   }
 
   function clearGoalLine() {
-    localStorage.removeItem(GOAL_KEY);
+    postGoalLine({ action: 'clear' });
     chart.data.datasets[2].data = [];
     chart.update();
   }
@@ -232,13 +239,10 @@
     icon.innerHTML = open ? '&#9650;' : '&#9660;';
   }
 
-  // Restore saved goal on load
-  const saved = localStorage.getItem(GOAL_KEY);
-  if (saved) {
-    const { startDate, rate } = JSON.parse(saved);
-    document.getElementById('goalStartDate').value = startDate;
-    document.getElementById('goalRate').value = rate;
-    renderGoalLine(startDate, rate);
+  if (savedGoalLine) {
+    document.getElementById('goalStartDate').value = savedGoalLine.startDate;
+    document.getElementById('goalRate').value = savedGoalLine.rate;
+    renderGoalLine(savedGoalLine.startDate, savedGoalLine.rate);
   }
 </script>
 

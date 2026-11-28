@@ -10,11 +10,14 @@ class ProgramState(Base):
     __tablename__ = "program_state"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    goal: Mapped[str] = mapped_column(String(20))  # "preserve" | "build"
+    goal: Mapped[str] = mapped_column(String(20))  # "endurance" | "strength"
+    schedule_type: Mapped[str] = mapped_column(String(20), default="upper_lower")  # "upper_lower" | "ppl"
     training_days_per_week: Mapped[int] = mapped_column(Integer)
     current_week: Mapped[int] = mapped_column(Integer, default=1)
     is_cold_start: Mapped[bool] = mapped_column(default=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+    goal_line_start_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    goal_line_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class WeeklyPlan(Base):
@@ -56,6 +59,22 @@ class ExerciseTemplate(Base):
     primary_muscle: Mapped[str | None] = mapped_column(String(100))
     secondary_muscles: Mapped[list] = mapped_column(JSONB, default=list)
     category: Mapped[str | None] = mapped_column(String(100))
+    equipment: Mapped[str | None] = mapped_column(String(50))  # Hevy's "equipment" field, e.g. "barbell", "none"
+    enabled: Mapped[bool] = mapped_column(default=True)  # user opt-out — excluded from rotation/selection when false
+
+
+class ExerciseProfile(Base):
+    """Named snapshot of which ExerciseTemplate rows are enabled — a lightweight stand-in
+    for per-user exercise selection (e.g. "mine" vs "wife's") until real multi-user support
+    exists. Loading a profile overwrites the live ExerciseTemplate.enabled flags; it doesn't
+    create a separate exercise pool."""
+    __tablename__ = "exercise_profiles"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    enabled_template_ids: Mapped[list] = mapped_column(JSONB, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
 class BodyWeight(Base):

@@ -4,9 +4,11 @@ from pydantic import BaseModel
 
 class PlannedSet(BaseModel):
     set_number: int
-    reps: int
-    load_kg: float
-    rpe_target: int
+    reps: int | None = None
+    load_lbs: float | None = None
+    rpe_target: int | None = None
+    duration_minutes: int | None = None
+    intensity: str | None = None
 
 
 class PlannedExercise(BaseModel):
@@ -14,11 +16,12 @@ class PlannedExercise(BaseModel):
     exercise_template_id: str
     name: str
     sets: list[PlannedSet]
+    superset_id: int | None = None
 
 
 class TrainingDay(BaseModel):
     day_of_week: str  # "monday" ... "sunday"
-    type: str  # "push" | "pull" | "legs" | "rest"
+    type: str  # "upper" | "lower" | "push" | "pull" | "legs" | "rest"
     exercises: list[PlannedExercise] = []
 
 

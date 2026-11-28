@@ -130,22 +130,31 @@ class HevyClient:
         day_type = day["type"].capitalize()
         title = f"W{plan['week_number']} {day_type} — {date_str}"
 
+        def _to_hevy_set(s: dict) -> dict:
+            if s.get("duration_minutes") is not None:
+                return {
+                    "type": "normal",
+                    "weight_kg": None,
+                    "reps": None,
+                    "distance_meters": None,
+                    "duration_seconds": s["duration_minutes"] * 60,
+                    "custom_metric": None,
+                }
+            return {
+                "type": "normal",
+                "weight_kg": s["load_lbs"] / 2.2046,
+                "reps": s["reps"],
+                "distance_meters": None,
+                "duration_seconds": None,
+                "custom_metric": None,
+            }
+
         exercises = [
             {
                 "exercise_template_id": ex["exercise_template_id"],
-                "superset_id": None,
+                "superset_id": ex.get("superset_id"),
                 "notes": None,
-                "sets": [
-                    {
-                        "type": "normal",
-                        "weight_kg": s["load_lbs"] / 2.2046,
-                        "reps": s["reps"],
-                        "distance_meters": None,
-                        "duration_seconds": None,
-                        "custom_metric": None,
-                    }
-                    for s in ex["sets"]
-                ],
+                "sets": [_to_hevy_set(s) for s in ex["sets"]],
             }
             for ex in day["exercises"]
         ]

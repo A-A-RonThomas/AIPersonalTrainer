@@ -15,6 +15,13 @@ def classify_template(template: dict) -> str | None:
     secondary = [s.lower() for s in (template.get("secondary_muscle_groups") or [])]
     secondary_str = " ".join(secondary)
 
+    # Running — Hevy tags cardio activities via primary_muscle_group == "cardio" (there's
+    # no separate "category" field despite the name). That alone isn't specific enough
+    # (it also covers Cycling, Rowing, Swimming, etc.), and name-matching alone isn't safe
+    # either ("Crunch" contains the substring "run") — require both signals together.
+    if primary == "cardio" and _contains(name, "run", "treadmill", "sprint"):
+        return "running"
+
     # Core / abs — check early so "core" doesn't bleed into other rules
     if _contains(primary, "core", "abs", "abdominal", "oblique") or _contains(
         name, "plank", "pallof", "dead bug", "bird dog", "ab wheel", "crunch", "sit-up", "situp"

@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.database import get_db
 from app.hevy.adapter import HevyClient
-from app.models import BodyWeight
+from app.models import BodyWeight, ProgramState
 from app.templating import templates
 
 router = APIRouter()
@@ -33,9 +33,18 @@ async def weight_chart(request: Request, db: Session = Depends(get_db)):
         "rolling": rolling,
     }
 
+    state = db.query(ProgramState).first()
+    goal_line = None
+    if state and state.goal_line_start_date and state.goal_line_rate is not None:
+        goal_line = {
+            "startDate": state.goal_line_start_date.isoformat(),
+            "rate": state.goal_line_rate,
+        }
+
     return templates.TemplateResponse(request, "weight.html", {
         "chart_data": chart_data,
         "today": date.today().isoformat(),
+        "goal_line": goal_line,
     })
 
 
@@ -105,6 +114,25 @@ async def sync_from_hevy(request: Request, db: Session = Depends(get_db)):
             imported += 1
 
     db.commit()
+    return RedirectResponse(url="/weight", status_code=303)
+
+
+@router.post("/weight/goal-line")
+async def save_goal_line(request: Request, db: Session = Depends(get_db)):
+    form = await request.form()
+    action = str(form.get("action", "apply"))
+    state = db.query(ProgramState).first()
+    if state:
+        if action == "clear":
+            state.goal_line_start_date = None
+            state.goal_line_rate = None
+        else:
+            start_date_str = str(form.get("startDate", ""))
+            rate_str = str(form.get("rate", ""))
+            if start_date_str and rate_str:
+                state.goal_line_start_date = date.fromisoformat(start_date_str)
+                state.goal_line_rate = float(rate_str)
+        db.commit()
     return RedirectResponse(url="/weight", status_code=303)
 
 
