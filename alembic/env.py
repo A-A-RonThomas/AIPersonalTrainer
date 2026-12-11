@@ -7,14 +7,14 @@ from sqlalchemy import engine_from_config, pool
 
 load_dotenv()
 
-from app.database import Base
+from app.database import Base, sqlalchemy_url
 import app.models  # noqa: F401 — registers all models
 
 config = context.config
 
 db_url = os.environ.get("DATABASE_URL")
 if db_url:
-    config.set_main_option("sqlalchemy.url", db_url)
+    config.set_main_option("sqlalchemy.url", sqlalchemy_url(db_url))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

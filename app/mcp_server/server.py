@@ -1,0 +1,276 @@
+"""
+MCP server: exposes the trainer to a Claude Pro chat (Claude Desktop) in place of the old
+Anthropic API calls. Claude is the qualitative layer; every tool funnels its input through
+app.services.planning, which validates against engine-built menus.
+
+The week renders as an MCP App (ui://trainer/week.html) inline in the chat. approve_week is
+app-only (visibility=["app"]): the host hides it from the model and only the card's Approve
+button can call it, which keeps "nothing writes to Hevy until explicit approval" a hard rule.
+"""
+
+import json
+from contextlib import contextmanager
+from functools import wraps
+from pathlib import Path
+from typing import Any, Callable
+
+from mcp.server.apps import Apps
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp_types import CallToolResult, TextContent, ToolAnnotations
+
+from app.config import settings
+from app.database import SessionLocal
+from app.hevy.adapter import HevyClient
+from app.mcp_server.instructions import GOAL_BLURBS, INSTRUCTIONS
+from app.services import planning
+from app.services.planning import PlanningError
+
+WEEK_UI = "ui://trainer/week.html"
+
+apps = Apps()
+apps.add_html_resource(
+    WEEK_UI,
+    (Path(__file__).parent / "week_view.html").read_text(encoding="utf-8"),
+    title="Training week",
+    prefers_border=True,
+)
+
+
+@contextmanager
+def _db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def _tool_errors(fn: Callable) -> Callable:
+    """Engine rejections go back to Claude as readable tool errors so it can correct and retry."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except PlanningError as e:
+            raise ToolError(str(e)) from e
+    return wrapper
+
+
+def _json(obj: Any) -> str:
+    return json.dumps(obj, indent=1, default=str)
+
+
+def _week_result(db, plan, lead: str = "") -> CallToolResult:
+    """Card data in structuredContent (UI only); a text summary in content for the model."""
+    view = planning.plan_view(db, plan)
+    text = (lead + "\n\n" if lead else "") + planning.plan_text(view)
+    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=view)
+
+
+READ_ONLY = ToolAnnotations(readOnlyHint=True)
+EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
+
+
+# ------------------------------------------------------------------ #
+# Weekly generation                                                    #
+# ------------------------------------------------------------------ #
+
+def prepare_week(notes: str = "", profile: str = "") -> str:
+    """Start planning next week: syncs completed workouts from Hevy, runs the deterministic
+    evaluation, and creates a fresh draft (replacing any existing draft for that week).
+    Returns plan_id, the goal, and per-day slot menus of enabled exercises to pick from.
+
+    notes: the user's freeform notes for the week (pain, boredom, fatigue, schedule) — optional.
+    profile: exercise profile name; required when profiles exist (the error lists them)."""
+    with _db() as db:
+        plan = planning.prepare_week(db, HevyClient(settings.hevy_api_key), notes, profile)
+        state = planning.get_state(db)
+        return _json({
+            "plan_id": plan.id,
+            "week_number": plan.week_number,
+            "start_date": plan.plan_json["start_date"],
+            "goal": state.goal,
+            "goal_scheme": GOAL_BLURBS.get(state.goal),
+            "calibration_weeks": state.is_cold_start,
+            "profile": plan.plan_json["_generation"]["profile"],
+            "notes": notes or None,
+            **planning.selection_menu(db, plan),
+            "next": "Call choose_exercises with picks = {day_of_week: {slot: template_id}} for every lifting day.",
+        })
+
+
+def choose_exercises(plan_id: int, picks: dict[str, dict[str, str]]) -> str:
+    """Set the exercise for every slot of every lifting day on a draft:
+    picks = {"monday": {"chest_compound": "<template_id>", ...}, ...}. Each template_id must be an
+    enabled option for that slot (from prepare_week / list_slot_options). Rejects the whole call
+    with a list of problems if anything is off-menu. Returns the coaching menu for finalize_week."""
+    with _db() as db:
+        plan = planning.set_picks(db, planning.get_plan(db, plan_id), picks)
+        return _json({
+            "plan_id": plan.id,
+            **planning.coaching_menu(db, plan),
+            "next": "Call finalize_week with review choices, cold_start_loads, and trainer_notes.",
+        })
+
+
+def get_coaching_menu(plan_id: int) -> str:
+    """Current review candidates (engine-proposed progressions and holds with their pre-computed
+    more-conservative alternatives and rolling history) and unpriced cold-start exercises on a plan. Use after a
+    swap to see whether the new exercise needs a review choice or a starting load."""
+    with _db() as db:
+        return _json(planning.coaching_menu(db, planning.get_plan(db, plan_id)))
+
+
+def finalize_week(
+    plan_id: int,
+    trainer_notes: str | None = None,
+    review: dict[str, str] | None = None,
+    cold_start_loads: dict[str, float] | None = None,
+) -> CallToolResult:
+    """Apply the coaching layer and render the week for the user to approve.
+
+    review: {review_key: "accept" | "hold" | "deload"} — keys/alternatives from the coaching menu
+      (progressions offer hold/deload; holds offer deload, for pain/injury notes only).
+      Default for anything omitted is the engine's proposal.
+    cold_start_loads: {template_id: load_lbs} — only for cold-start exercises.
+    trainer_notes: 3-5 sentence trainer-voice summary of the week's changes.
+    Merges with earlier calls, so it can be called again to revise any piece."""
+    with _db() as db:
+        plan = planning.set_coaching(db, planning.get_plan(db, plan_id), review, cold_start_loads, trainer_notes)
+        cold_left = [c["name"] for c in planning.coaching_menu(db, plan)["cold_start"] if c["current_load_lbs"] is None]
+        lead = "Week rendered. The user approves it with the Approve button on the card."
+        if cold_left:
+            lead += f" Still unpriced (load TBD): {', '.join(cold_left)}."
+        return _week_result(db, plan, lead)
+
+
+# ------------------------------------------------------------------ #
+# Viewing / edits                                                      #
+# ------------------------------------------------------------------ #
+
+def show_week(plan_id: int | None = None) -> CallToolResult:
+    """Render a week as cards (latest plan when plan_id is omitted), with the diff vs last week."""
+    with _db() as db:
+        return _week_result(db, planning.get_plan(db, plan_id))
+
+
+def list_plans(limit: int = 8) -> str:
+    """Recent plans: id, week, start date, goal, status."""
+    from sqlalchemy import desc
+
+    from app.models import WeeklyPlan
+
+    with _db() as db:
+        rows = db.query(WeeklyPlan).order_by(desc(WeeklyPlan.id)).limit(limit).all()
+        return _json([
+            {"plan_id": p.id, "week": p.week_number, "start_date": p.start_date, "goal": p.goal, "status": p.status}
+            for p in rows
+        ])
+
+
+def list_slot_options(slot: str) -> str:
+    """Enabled exercises (name, template_id) for a slot, e.g. "horizontal_pull"."""
+    with _db() as db:
+        pool = planning.enabled_pool(db)
+        if slot not in pool:
+            raise PlanningError(f"No enabled exercises for slot {slot!r}. Slots: {sorted(pool)}")
+        return _json(pool[slot])
+
+
+def swap_exercise(plan_id: int, day_of_week: str, slot: str, template_id: str) -> str:
+    """Replace the exercise in one slot on one day with another enabled option for that slot.
+    Sets/reps/load are recomputed by the engine for the new exercise. Doesn't redraw the card —
+    call show_week once after finishing a batch of edits."""
+    with _db() as db:
+        plan = planning.swap_exercise(db, planning.get_plan(db, plan_id), day_of_week, slot, template_id)
+        menu = planning.coaching_menu(db, plan)
+        new = [ex for d in plan.plan_json["days"] if d["day_of_week"] == day_of_week.lower()
+               for ex in d["exercises"] if ex["slot"] == slot][0]
+        follow = []
+        if new["exercise_template_id"] in menu["review"] or slot in menu["review"]:
+            follow.append("it has a progression under review (default accept)")
+        if any(c["exercise_template_id"] == template_id and c["current_load_lbs"] is None for c in menu["cold_start"]):
+            follow.append("it's cold-start and needs a starting load via finalize_week")
+        return f"Swapped {day_of_week} {slot} to {new['name']}." + (f" Note: {'; '.join(follow)}." if follow else "")
+
+
+def move_workout(plan_id: int, from_day: str, to_day: str) -> str:
+    """Move a workout to another day by swapping the two days' contents (e.g. thursday's lower
+    day onto a rest friday makes thursday the rest day). Doesn't redraw the card — call
+    show_week once after finishing a batch of edits."""
+    with _db() as db:
+        plan = planning.move_workout(db, planning.get_plan(db, plan_id), from_day, to_day)
+        layout = ", ".join(f"{d['day_of_week'][:3]} {d['type']}" for d in plan.plan_json["days"])
+        return f"Moved. Week is now: {layout}."
+
+
+# ------------------------------------------------------------------ #
+# App-only: the user's Approve click                                   #
+# ------------------------------------------------------------------ #
+
+def approve_week(plan_id: int, revision: str) -> CallToolResult:
+    """Approve a draft and push it to Hevy, or push pending edits on an approved week.
+    App-only: called by the card's button, never by the model. revision must match the plan's
+    current state, so an outdated card can't push something other than what it shows."""
+    with _db() as db:
+        plan = planning.approve_and_push(db, HevyClient(settings.hevy_api_key), planning.get_plan(db, plan_id), revision)
+        return _week_result(db, plan, "Approved and pushed to Hevy by the user.")
+
+
+def _register(fn: Callable, *, ui: bool = False, app_only: bool = False, annotations: ToolAnnotations = EDIT):
+    wrapped = _tool_errors(fn)
+    if ui:
+        apps.tool(resource_uri=WEEK_UI, visibility=["app"] if app_only else None, annotations=annotations)(wrapped)
+    else:
+        mcp.tool(annotations=annotations)(wrapped)
+
+
+# UI tools belong to the Apps extension and must be registered before the server collects it.
+_register(finalize_week, ui=True)
+_register(show_week, ui=True, annotations=READ_ONLY)
+_register(approve_week, ui=True, app_only=True,
+          annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
+
+mcp = MCPServer(
+    "personal-trainer",
+    title="AI Personal Trainer",
+    instructions=INSTRUCTIONS,
+    extensions=[apps],
+)
+
+# ------------------------------------------------------------------ #
+# Prompts: entry points in Claude Desktop's "+" menu                   #
+# ------------------------------------------------------------------ #
+
+@mcp.prompt(title="Plan next week", description="Generate next week's training plan from your Hevy history.")
+def plan_next_week(profile: str = "", notes: str = "") -> str:
+    who = f"for the {profile} exercise profile" if profile.strip() else "(ask me which exercise profile if the server needs one)"
+    return (
+        f"Plan my next training week {who} using the personal-trainer tools. "
+        f"My notes for this week: {notes.strip() or 'none'}. "
+        "Follow the weekly flow: prepare_week, choose_exercises, then finalize_week to draw the card. "
+        "Don't ask me anything else unless a tool requires it."
+    )
+
+
+@mcp.prompt(title="Show this week", description="Draw the current week's plan as a card.")
+def show_this_week() -> str:
+    return "Show my current training week with the personal-trainer show_week tool."
+
+
+@mcp.prompt(title="Change this week", description="Edit the current week (swap exercises, move days).")
+def change_this_week(change: str) -> str:
+    return (
+        f"Change my current training week: {change.strip()}. Use the personal-trainer edit tools, "
+        "then redraw the card once with show_week."
+    )
+
+
+_register(prepare_week)
+_register(choose_exercises)
+_register(get_coaching_menu, annotations=READ_ONLY)
+_register(list_plans, annotations=READ_ONLY)
+_register(list_slot_options, annotations=READ_ONLY)
+_register(swap_exercise)
+_register(move_workout)

@@ -1,34 +1,22 @@
 {% extends "base.html" %}
-{% block title %}Week {{ plan.week_number }} Plan{% endblock %}
+{% block title %}Week {{ view.week_number }} Plan{% endblock %}
 {% block content %}
 
-{# Build last-week load map for diff display #}
-{% if prev_plan is defined and prev_plan %}
-  {% set prev_loads = namespace(map={}) %}
-  {% for day in prev_plan.plan_json.days %}
-    {% for ex in day.exercises %}
-      {% if ex.sets %}
-        {# store as "name": load #}
-      {% endif %}
-    {% endfor %}
-  {% endfor %}
-{% endif %}
-
 <div class="meta-row">
-  <span class="badge badge-{{ plan.status }}">{{ plan.status }}</span>
-  <span class="meta-item">Week {{ plan.week_number }}</span>
-  <span class="meta-item">{{ plan.plan_json.start_date }}</span>
-  <span class="badge badge-{{ plan.plan_json.goal }}">{{ plan.plan_json.goal }}</span>
-  <a href="/" style="margin-left:auto;" class="btn btn-ghost" style="font-size:0.8rem;">← Home</a>
+  <span class="badge badge-{{ view.status }}">{{ "edited — not pushed" if view.unpushed_changes else view.status }}</span>
+  <span class="meta-item">Week {{ view.week_number }}</span>
+  <span class="meta-item">{{ view.start_date }}</span>
+  <span class="badge badge-{{ view.goal }}">{{ view.goal }}</span>
+  {% if view.profile %}<span class="meta-item">{{ view.profile }}</span>{% endif %}
+  <a href="/" style="margin-left:auto;" class="btn btn-ghost">← Home</a>
 </div>
 
-{% if plan.trainer_notes %}
-<div class="trainer-notes">{{ plan.trainer_notes }}</div>
+{% if view.trainer_notes %}
+<div class="trainer-notes">{{ view.trainer_notes }}</div>
 {% endif %}
 
-{# Week grid #}
 <div class="week-grid" id="plan-grid">
-{% for day in plan.plan_json.days %}
+{% for day in view.days %}
 <div class="card">
   <div class="card-header">
     {{ day.day_of_week | capitalize }}
@@ -40,48 +28,37 @@
   {% else %}
     <table class="exercise-table">
       <thead>
-        <tr>
-          <th>Exercise</th>
-          <th>Sets × Reps</th>
-          <th>Load</th>
-          <th></th>
-        </tr>
+        <tr><th>Exercise</th><th>Sets × Reps</th><th>Load</th><th></th></tr>
       </thead>
       <tbody>
       {% set ns = namespace(prev_ss=none) %}
       {% for ex in day.exercises %}
-        {# Insert superset group header when a new superset starts #}
         {% if ex.superset_id is not none and ex.superset_id != ns.prev_ss %}
-        <tr class="superset-header">
-          <td colspan="4">Superset {{ ex.superset_id }}</td>
-        </tr>
+        <tr class="superset-header"><td colspan="4">Superset {{ ex.superset_id }}</td></tr>
         {% elif ex.superset_id is none and ns.prev_ss is not none %}
-        <tr class="superset-header">
-          <td colspan="4">Solo</td>
-        </tr>
+        <tr class="superset-header"><td colspan="4">Solo</td></tr>
         {% endif %}
         <tr{% if ex.superset_id is not none %} class="superset-row"{% endif %}>
           <td>
             <div class="exercise-name">{{ ex.name }}</div>
             <div class="slot-label">{{ ex.slot }}</div>
           </td>
-          <td>{{ ex.sets | length }} × {{ ex.sets[0].reps if ex.sets else "—" }}</td>
           <td>
-            {% if ex.sets and ex.sets[0].load_lbs > 0 %}
-              {{ ex.sets[0].load_lbs }} lbs
-            {% else %}
-              <span style="color:#555">TBD</span>
+            {{ ex.sets }} × {{ ex.reps if ex.reps else "—" }}
+            {% if view.has_last_week and ex.last_week and (ex.last_week.name != ex.name or ex.last_week.sets != ex.sets or ex.last_week.reps != ex.reps or ex.last_week.load_lbs != ex.load_lbs) %}
+              <div class="slot-label">was {% if ex.last_week.name != ex.name %}{{ ex.last_week.name }} {% endif %}{{ ex.last_week.sets }}×{{ ex.last_week.reps }}{% if ex.last_week.load_lbs %} @ {{ ex.last_week.load_lbs }}{% endif %}</div>
             {% endif %}
           </td>
           <td>
-            {% if ex._progression is defined %}
-              {% if ex._progression.action in ("progress_reps", "add_set", "progress_load") %}
-                <span class="diff-up" title="{{ ex._progression.reason }}">▲</span>
-              {% elif ex._progression.action in ("deload", "transition") %}
-                <span class="diff-down" title="{{ ex._progression.reason }}">▼</span>
-              {% else %}
-                <span class="diff-hold" title="{{ ex._progression.reason }}">—</span>
-              {% endif %}
+            {% if ex.load_lbs %}{{ ex.load_lbs }} lbs{% else %}<span style="color:#555">TBD</span>{% endif %}
+          </td>
+          <td>
+            {% if ex.action in ("progress_reps", "add_set", "progress_load") %}
+              <span class="diff-up" title="{{ ex.reason }}">▲</span>
+            {% elif ex.action in ("deload", "transition") %}
+              <span class="diff-down" title="{{ ex.reason }}">▼</span>
+            {% elif ex.action %}
+              <span class="diff-hold" title="{{ ex.reason }}">—</span>
             {% endif %}
           </td>
         </tr>
@@ -94,70 +71,27 @@
 {% endfor %}
 </div>
 
-{# Chat + action panel #}
-<div style="margin-top:2rem; display:grid; grid-template-columns:1fr 1fr; gap:1.5rem; align-items:start;">
-
-  <div class="card">
-    <div class="card-header">
-      {% if plan.status == "approved" %}Mid-week tweaks{% else %}Edit via chat{% endif %}
-    </div>
-    {% if plan.status == "approved" %}
-    <p style="color:#888; font-size:0.82rem; margin-bottom:0.75rem;">
-      Changes will be pushed to Hevy immediately.
+<div class="card" style="margin-top:2rem;">
+  {% if view.stage != "ready" %}
+    <div class="card-header">In progress</div>
+    <p style="color:#888; font-size:0.85rem;">Claude is still building this week (exercise picks / coaching review).</p>
+  {% elif view.status == "draft" or view.unpushed_changes %}
+    <div class="card-header">{{ "Approve & push to Hevy" if view.status == "draft" else "Push changes to Hevy" }}</div>
+    <p style="color:#888; font-size:0.85rem; margin-bottom:1rem;">
+      Normally done from the card in Claude. Edits go through Claude chat.
     </p>
-    {% endif %}
-    <div class="chat-log" id="chat-log">
-      {% for msg in messages %}
-        <div class="chat-msg chat-msg-{{ msg.role }}">{{ msg.content }}</div>
-      {% endfor %}
-    </div>
-    <form
-      hx-post="/plan/{{ plan.id }}/chat"
-      hx-target="body"
-      hx-swap="outerHTML"
-      class="chat-form"
-      id="chat-form"
-    >
-      <input
-        name="message"
-        class="chat-input"
-        placeholder="{% if plan.status == 'approved' %}swap incline press — shoulder's flaring up…{% else %}swap barbell rows — shoulder's cranky…{% endif %}"
-        autocomplete="off"
-        id="chat-input"
-      />
-      <button type="submit" class="btn btn-primary" id="send-btn">
-        <span id="send-label">Send</span>
-        <span class="htmx-indicator" style="margin-left:0.3rem;"><span class="spinner"></span></span>
+    <form method="post" action="/plan/{{ view.plan_id }}/approve"
+          onsubmit="return confirm('Push this plan to Hevy?')">
+      <input type="hidden" name="revision" value="{{ view.revision }}">
+      <button type="submit" class="btn btn-success">
+        {{ "Approve & Push to Hevy" if view.status == "draft" else "Push changes to Hevy" }}
       </button>
     </form>
-    <script>
-      document.getElementById('chat-form').addEventListener('submit', function() {
-        var btn = document.getElementById('send-btn');
-        var label = document.getElementById('send-label');
-        btn.disabled = true;
-        label.textContent = 'Sending…';
-      });
-    </script>
-  </div>
-
-  <div class="card">
-    {% if plan.status == "draft" %}
-    <div class="card-header">Approve & push to Hevy</div>
-    <p style="color:#888; font-size:0.85rem; margin-bottom:1rem;">
-      Review the plan above. Once approved, it will be pushed to Hevy as a routine.
-      This cannot be undone.
-    </p>
-    <form method="post" action="/plan/{{ plan.id }}/approve"
-          onsubmit="return confirm('Push this plan to Hevy?')">
-      <button type="submit" class="btn btn-success">Approve & Push to Hevy</button>
-    </form>
-    {% else %}
+  {% else %}
     <div class="card-header">Status</div>
     <p style="color:#81c784; margin-bottom:0.5rem;">Approved and pushed to Hevy.</p>
     <p style="color:#555; font-size:0.82rem;">{{ plan.approved_at }}</p>
-    {% endif %}
-  </div>
-
+  {% endif %}
 </div>
 
 {% endblock %}

@@ -10,17 +10,25 @@ progression (which would otherwise just +1 the old reps), after which it behaves
 like any other exercise. In steady state (no goal switch) this never fires, since
 every progression decision already keeps reps >= the active scheme's rep_min.
 
+Each logged set is scored against the rep target the approved plan prescribed
+for that week (prescriptions: {(week_number, template_id): reps}). Hevy records
+only what was done — no target — so without the plan every set "hit" its own rep
+count and a 6/6/10 session against a 3x6 target read as a clean 10-rep week.
+History with no matching plan (pre-app, or outside any approved week) falls back
+to the lowest rep count among the top-load sets, so progression builds from the
+weakest full-load set rather than the best one — see _target_reps.
+
 A set logged at a lighter load than the heaviest one in the same session counts
 as failed regardless of reps hit at that lighter weight — see _sets_from_history.
 This is what lets a mid-exercise weight drop trigger hold/deload instead of
 reading as a clean pass.
 
 build_eval_map also returns, alongside each default decision, a set of
-pre-computed conservative alternatives (hold/deload) for exercises the engine
-proposes to progress. Those exist only so the Claude bounded-review step in
+pre-computed conservative alternatives: hold/deload for exercises the engine
+proposes to progress, deload for exercises it holds. Those exist only so the Claude bounded-review step in
 the trainer layer can pick a more conservative option when history/notes
 justify it — Claude selects from this fixed menu, it never computes its own
-numbers, and decisions that are already hold/deload/transition get no
+numbers, and decisions that are already deload/transition get no
 alternatives (nothing for Claude to soften further).
 """
 
@@ -45,23 +53,61 @@ def _max_load(h: ExerciseHistory) -> float:
     return max((s.get("load_lbs") or 0) for s in h.sets_data)
 
 
-def _sets_from_history(h: ExerciseHistory) -> list[SetResult]:
-    """Build per-set results from a logged session, treating a load drop within the
+Prescriptions = dict[tuple[int, str], int]
+
+
+def _by_recency(history: list[ExerciseHistory]) -> list[ExerciseHistory]:
+    """Newest first — an exercise can be trained twice in one week, so date breaks ties."""
+    return sorted(history, key=lambda h: (h.week_number, h.workout_date), reverse=True)
+
+
+def _latest(history: list[ExerciseHistory]) -> ExerciseHistory:
+    return _by_recency(history)[0]
+
+
+def _missed(h: ExerciseHistory, target_reps: int) -> bool:
+    return any(s.reps_completed < s.reps_prescribed for s in _sets_from_history(h, target_reps))
+
+
+def _missed_previous_session(history: list[ExerciseHistory], prescriptions: Prescriptions) -> bool:
+    """Did the session before the latest one — same exercise, same load, same rep target —
+    also miss reps? Two misses in a row at one prescription is what earns a deload; a
+    single off day only earns a hold."""
+    ordered = _by_recency(history)
+    last = ordered[0]
+    target, load = _target_reps(last, prescriptions), _max_load(last)
+    for prev in ordered[1:]:
+        if prev.exercise_template_id != last.exercise_template_id:
+            continue
+        same_rx = _max_load(prev) == load and _target_reps(prev, prescriptions) == target
+        return same_rx and _missed(prev, target)
+    return False
+
+
+def _target_reps(h: ExerciseHistory, prescriptions: Prescriptions) -> int:
+    """The rep target this session was performed against."""
+    planned = prescriptions.get((h.week_number, h.exercise_template_id)) if h.week_number else None
+    if planned:
+        return planned
+    top = _max_load(h)
+    return min(((s.get("reps") or 0) for s in h.sets_data if (s.get("load_lbs") or 0) >= top), default=0)
+
+
+def _sets_from_history(h: ExerciseHistory, target_reps: int) -> list[SetResult]:
+    """Score each logged set against the session's rep target, treating a load drop within the
     exercise as a failed set regardless of the rep count hit at the lighter weight.
 
     The plan always prescribes one uniform load across every set of an exercise
-    (see _fill_sets), so the heaviest load actually logged that session IS the
+    (see planning.rebuild), so the heaviest load actually logged that session IS the
     prescription — any set logged below it means the user couldn't hold the
-    prescribed weight and had to back off mid-exercise. Hevy gives no separate
-    "target reps" field (it only records what was actually done, and always marks
-    sets completed), so without this, a dropped-weight set that still hit some rep
-    count at the lighter load read as a clean success and progression kept
-    climbing straight past a weight the user had already struggled to hold.
+    prescribed weight and had to back off mid-exercise. Hevy always marks sets
+    completed, so without this a dropped-weight set read as a clean success and
+    progression kept climbing past a weight the user had already struggled to hold.
     """
     prescribed_load = _max_load(h)
     return [
         SetResult(
-            reps_prescribed=s.get("reps") or 0,
+            reps_prescribed=target_reps,
             reps_completed=(
                 0 if (s.get("load_lbs") or 0) < prescribed_load
                 else (s.get("reps") or 0) if s.get("completed") else 0
@@ -78,20 +124,20 @@ def evaluate_exercise(
     slot: str,
     history: list[ExerciseHistory],
     goal: str = "endurance",
+    prescriptions: Prescriptions | None = None,
 ) -> ProgressionDecision:
     scheme = get_scheme(goal)
 
     if not history:
         return ProgressionDecision("hold", 0, scheme.rep_min, 0, "no history — cold start, hold load")
 
-    sorted_h = sorted(history, key=lambda h: h.week_number, reverse=True)
-    last_week = sorted_h[0]
-
-    sets = _sets_from_history(last_week)
-
-    current_load = _max_load(last_week)
-    current_reps = max((s.reps_prescribed for s in sets), default=0)
+    prescriptions = prescriptions or {}
+    last = _latest(history)
+    current_reps = _target_reps(last, prescriptions)
+    sets = _sets_from_history(last, current_reps)
+    current_load = _max_load(last)
     current_sets = len(sets)
+    dropped = sum(1 for s in sets if s.load_lbs < current_load)
 
     if current_reps and current_reps < scheme.rep_min:
         new_load = round5(current_load * TRANSITION_FACTOR)
@@ -100,7 +146,11 @@ def evaluate_exercise(
             f"switching to {goal} scheme — {current_load}->{new_load} lbs, {scheme.rep_min} reps",
         )
 
-    return evaluate_sets(sets, current_reps, current_sets, current_load, scheme)
+    return evaluate_sets(
+        sets, current_reps, current_sets, current_load, scheme,
+        missed_previous_session=_missed_previous_session(history, prescriptions),
+        dropped_sets=dropped,
+    )
 
 
 def evaluate_exercise_with_alternatives(
@@ -108,29 +158,32 @@ def evaluate_exercise_with_alternatives(
     slot: str,
     history: list[ExerciseHistory],
     goal: str = "endurance",
+    prescriptions: Prescriptions | None = None,
 ) -> tuple[ProgressionDecision, dict[str, ProgressionDecision]]:
-    """Like evaluate_exercise, but also returns the review menu (empty unless the
-    default decision is a progression)."""
-    decision = evaluate_exercise(exercise_template_id, slot, history, goal)
-    if decision.action not in PROGRESSION_ACTIONS or not history:
+    """Like evaluate_exercise, but also returns the review menu: a progression can be pulled
+    back to hold or deload, a hold can be pulled back to deload (e.g. a pain note on a lift
+    that's already struggling). Deloads and transitions get no menu — nothing more conservative."""
+    decision = evaluate_exercise(exercise_template_id, slot, history, goal, prescriptions)
+    reviewable = decision.action in PROGRESSION_ACTIONS or (decision.action == "hold" and decision.new_load_lbs > 0)
+    if not reviewable or not history:
         return decision, {}
 
     scheme = get_scheme(goal)
-    last_week = sorted(history, key=lambda h: h.week_number, reverse=True)[0]
-    current_load = _max_load(last_week)
-    current_reps = max((s.get("reps") or 0 for s in last_week.sets_data), default=0)
-    current_sets = len(last_week.sets_data)
+    last = _latest(history)
+    current_load = _max_load(last)
+    current_reps = _target_reps(last, prescriptions or {})
+    current_sets = len(last.sets_data)
 
-    alternatives = {
-        "hold": hold_alternative(current_reps, current_sets, current_load),
-        "deload": deload_alternative(current_reps, current_sets, current_load, scheme),
-    }
+    alternatives = {"deload": deload_alternative(current_reps, current_sets, current_load, scheme)}
+    if decision.action in PROGRESSION_ACTIONS:
+        alternatives = {"hold": hold_alternative(current_reps, current_sets, current_load), **alternatives}
     return decision, alternatives
 
 
 def build_eval_map(
     history_rows: list[ExerciseHistory],
     goal: str = "endurance",
+    prescriptions: Prescriptions | None = None,
 ) -> tuple[
     dict[str, ProgressionDecision],
     dict[str, ProgressionDecision],
@@ -151,7 +204,7 @@ def build_eval_map(
     id_map: dict[str, ProgressionDecision] = {}
     id_alt_map: dict[str, dict[str, ProgressionDecision]] = {}
     for eid, rows in by_id.items():
-        decision, alts = evaluate_exercise_with_alternatives(eid, id_to_slot[eid], rows, goal)
+        decision, alts = evaluate_exercise_with_alternatives(eid, id_to_slot[eid], rows, goal, prescriptions)
         id_map[eid] = decision
         if alts:
             id_alt_map[eid] = alts
@@ -159,7 +212,7 @@ def build_eval_map(
     slot_map: dict[str, ProgressionDecision] = {}
     slot_alt_map: dict[str, dict[str, ProgressionDecision]] = {}
     for slot, rows in by_slot.items():
-        decision, alts = evaluate_exercise_with_alternatives("", slot, rows, goal)
+        decision, alts = evaluate_exercise_with_alternatives("", slot, rows, goal, prescriptions)
         slot_map[slot] = decision
         if alts:
             slot_alt_map[slot] = alts

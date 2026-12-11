@@ -18,59 +18,13 @@
 
 <div class="card" style="margin-bottom:1.5rem;">
   <div class="card-header">Generate This Week</div>
-  <form method="post" action="/generate" id="gen-form">
-    {% if profiles %}
-    <div class="form-group">
-      <label class="form-label">Exercise profile</label>
-      <select name="profile_id" class="form-select" required>
-        <option value="" disabled selected>Which profile are you generating for?</option>
-        {% for p in profiles %}
-        <option value="{{ p.id }}">{{ p.name }}</option>
-        {% endfor %}
-      </select>
-    </div>
-    {% endif %}
-    <div class="form-group">
-      <label class="form-label">Notes / overrides (optional)</label>
-      <textarea name="notes" class="form-textarea" placeholder="e.g. left shoulder still cranky, skip incline this week / only 4 days available"></textarea>
-    </div>
-    <button type="submit" class="btn btn-primary">
-      Generate Week {{ state.current_week }}
-      <span class="htmx-indicator"><span class="spinner"></span></span>
-    </button>
-  </form>
+  <p style="color:#888; font-size:0.9rem;">
+    Week {{ state.current_week }} is generated in Claude Desktop through the
+    <strong>personal-trainer</strong> MCP connector — ask it to
+    <em>"plan next week"</em> (with any notes, and which exercise profile).
+    Review, edit, and approve right on the card in the chat.
+  </p>
 </div>
-
-<div class="loading-overlay" id="gen-loading-overlay">
-  <div class="spinner-lg"></div>
-  <p class="loading-message" id="gen-loading-message">Syncing last week's Hevy history…</p>
-</div>
-<script>
-  (function () {
-    var form = document.getElementById('gen-form');
-    var overlay = document.getElementById('gen-loading-overlay');
-    var msgEl = document.getElementById('gen-loading-message');
-    var messages = [
-      "Syncing last week's Hevy history…",
-      "Evaluating each lift — reps, sets, deloads…",
-      "Selecting this week's exercises…",
-      "Assigning working weights…",
-      "Writing your trainer notes…",
-      "Almost done — putting the week together…",
-    ];
-    form.addEventListener('submit', function () {
-      overlay.style.display = 'flex';
-      var i = 0;
-      msgEl.textContent = messages[0];
-      setInterval(function () {
-        i = (i + 1) % messages.length;
-        msgEl.textContent = messages[i];
-      }, 2200);
-      var btn = form.querySelector('button[type="submit"]');
-      if (btn) btn.disabled = true;
-    });
-  })();
-</script>
 
 {% if all_plans %}
 <div class="section-title">Plans</div>

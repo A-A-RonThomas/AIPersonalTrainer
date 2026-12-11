@@ -19,8 +19,10 @@ Decision per exercise per week:
   progress_reps – all sets hit all reps, under rep cap → +1 rep
   add_set       – endurance, all sets hit all reps, at rep cap, under set cap → +1 set, reps reset
   progress_load – strength/hypertrophy, all sets hit all reps, at rep cap → load up, reps reset
-  hold          – hit reps but last set failed, or capped at max sets/reps
-  deload        – missed reps on multiple sets → load down, reps reset
+  hold          – first session with missed reps (any number of sets) → repeat the same
+                  prescription; or capped at max sets/reps
+  deload        – missed reps again the next session at the same prescription, or had to drop
+                  the weight mid-exercise on 2+ sets → load down ~10%, reps reset
 """
 
 from dataclasses import dataclass
@@ -28,7 +30,7 @@ from dataclasses import dataclass
 REP_BAND_MIN = 12
 REP_BAND_MAX = 20
 MAX_SETS = 5
-DELOAD_FACTOR = 0.85
+DELOAD_FACTOR = 0.9
 TRANSITION_FACTOR = 0.7  # one-time load cut when moving off the old low-rep scheme
 
 
@@ -81,7 +83,11 @@ def evaluate_sets(
     current_sets: int,
     load_lbs: float,
     scheme: ProgressionScheme = DEFAULT_SCHEME,
+    missed_previous_session: bool = False,
+    dropped_sets: int = 0,
 ) -> ProgressionDecision:
+    """missed_previous_session: the prior session at this same exercise/load/rep target also had
+    missed reps. dropped_sets: sets logged below the session's top load (weight stripped mid-exercise)."""
     if not sets:
         return ProgressionDecision(
             "hold", round5(load_lbs), current_reps, current_sets, "no sets recorded"
@@ -114,16 +120,21 @@ def evaluate_sets(
             f"capped at {scheme.max_sets} sets x {scheme.rep_max} reps — holding",
         )
 
-    if failed == 1 and total >= 3:
-        return ProgressionDecision(
-            "hold", round5(load_lbs), current_reps, current_sets,
-            "last set incomplete — holding",
-        )
-
     deload = round5(load_lbs * scheme.deload_factor)
+    if dropped_sets >= 2:
+        return ProgressionDecision(
+            "deload", deload, scheme.rep_min, current_sets,
+            f"had to drop the weight on {dropped_sets} sets → deload to {deload} lbs, reset to {scheme.rep_min} reps",
+        )
+    if missed_previous_session:
+        return ProgressionDecision(
+            "deload", deload, scheme.rep_min, current_sets,
+            f"missed reps two sessions running at {round5(load_lbs)} lbs × {current_reps} → deload to {deload} lbs, reset to {scheme.rep_min} reps",
+        )
     return ProgressionDecision(
-        "deload", deload, scheme.rep_min, current_sets,
-        f"{failed}/{total} sets missed reps → deload to {deload} lbs, reset to {scheme.rep_min} reps",
+        "hold", round5(load_lbs), current_reps, current_sets,
+        f"{failed}/{total} sets short of {current_reps} reps → repeating {current_sets}×{current_reps} @ {round5(load_lbs)} "
+        f"(deloads if missed again)",
     )
 
 
@@ -140,7 +151,7 @@ def hold_alternative(current_reps: int, current_sets: int, current_load: float) 
 def deload_alternative(
     current_reps: int, current_sets: int, current_load: float, scheme: ProgressionScheme,
 ) -> ProgressionDecision:
-    """Pre-computed conservative alternative to a proposed progression — see hold_alternative."""
+    """Pre-computed conservative alternative to a proposed progression or a hold — see hold_alternative."""
     deload = round5(current_load * scheme.deload_factor)
     return ProgressionDecision(
         "deload", deload, scheme.rep_min, current_sets,

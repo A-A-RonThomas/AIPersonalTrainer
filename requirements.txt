@@ -6,6 +6,6 @@ psycopg[binary]
 python-dotenv
 pydantic-settings
 httpx
-anthropic
+mcp>=2.3
 jinja2
 python-multipart
