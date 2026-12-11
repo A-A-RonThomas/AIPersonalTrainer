@@ -108,11 +108,6 @@ class HevyClient:
     def update_routine(self, routine_id: str, routine: dict) -> dict:
         return self._put(f"/routines/{routine_id}", {"routine": routine})
 
-    def delete_routine(self, routine_id: str) -> None:
-        r = httpx.delete(f"{HEVY_BASE}/routines/{routine_id}", headers=self._headers, timeout=30)
-        if not r.is_success:
-            raise ValueError(f"Hevy {r.status_code} on DELETE /routines/{routine_id}: {r.text}")
-
     # ------------------------------------------------------------------ #
     # Plan → Hevy routine conversion                                       #
     # ------------------------------------------------------------------ #

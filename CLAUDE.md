@@ -106,6 +106,7 @@ No running days exist anywhere in the skeleton — see [Running is entirely out 
 - Hevy explicitly warns the API may change or be abandoned — wrap it in a thin adapter layer that can be swapped.
 - Relevant endpoints: `GET /v1/workouts` (completed sessions), `GET /v1/exercise_history/{id}`, `GET /v1/exercise_templates` (each carries primary/secondary muscle tags — needed to map slots → real exercises), `GET /v1/routines`, `POST /v1/routines` (create), `PUT /v1/routines/{id}` (update). IDs are UUIDs.
 - Exercise selection must resolve to real exercise_template IDs — never freeform exercise names that won't map.
+- The API has no routine delete (`DELETE /v1/routines/{id}` returns 404), so the app never tries to delete. Each approved week creates new routines and old ones are removed by hand in Hevy. After a `move_workout` on an approved week, a routine whose day became rest is reused for the newly scheduled day instead of creating another.
 
 ## Front end & review gate
 

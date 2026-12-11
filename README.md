@@ -106,6 +106,7 @@ Fully quit Claude Desktop (from the system tray / menu bar, not just the window)
 - When exercise profiles exist, a plan needs one: Claude asks if you didn't say.
 - Only the newest card can approve. If the plan changed after a card was drawn, its Approve button is refused, so ask Claude to show the week again.
 - Changes after approval show a **Push changes to Hevy** button on the card. Nothing reaches Hevy until you click it.
+- Each approved week adds its routines to Hevy. Hevy's API can't delete routines, so remove old weeks' routines by hand in the Hevy app.
 - Claude will ask permission the first time it uses each tool. Allowing the planning tools always is safe: they only edit drafts in this app's database.
 
 ### How progression is decided

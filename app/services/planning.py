@@ -614,30 +614,21 @@ def approve_and_push(db: Session, hevy: HevyClient, plan: WeeklyPlan, revision: 
     if plan.status == "approved":
         if not plan_json.get("_unpushed_changes"):
             raise PlanningError("Already approved and in sync with Hevy.")
-    existing = plan_json.get("hevy_routine_ids", {})
-    # Routines for days that are now rest (after a move) get deleted, not orphaned.
-    lifting = {d["day_of_week"] for d in lifting_days(plan_json)}
-    for dow, rid in list(existing.items()):
-        if dow not in lifting:
-            try:
-                hevy.delete_routine(rid)
-            except ValueError:
-                pass
-            existing.pop(dow)
+    # Hevy's API can't delete routines, so old ones are left for the user to remove by hand.
+    # After a move_workout, a routine whose day became rest is reused for a lifting day
+    # that has none, rather than creating another routine.
+    existing = dict(plan_json.get("hevy_routine_ids", {}))
+    lifting = [d["day_of_week"] for d in lifting_days(plan_json)]
+    freed = [existing.pop(dow) for dow in list(existing) if dow not in lifting]
+    for dow in lifting:
+        if dow not in existing and freed:
+            existing[dow] = freed.pop(0)
 
     results = hevy.push_plan(plan_json, routine_ids=existing)
     plan_json["hevy_routine_ids"] = {r["day"]: _routine_id(r["result"]) or existing.get(r["day"]) for r in results}
     plan_json.pop("_unpushed_changes", None)
 
     if plan.status == "draft":
-        prev = previous_approved(db, plan)
-        if prev and prev.plan_json:
-            for rid in prev.plan_json.get("hevy_routine_ids", {}).values():
-                if rid:
-                    try:
-                        hevy.delete_routine(rid)
-                    except ValueError:
-                        pass
         plan.status = "approved"
         plan.approved_at = datetime.utcnow()
         state = get_state(db)
