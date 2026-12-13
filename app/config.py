@@ -8,6 +8,10 @@ class Settings(BaseSettings):
     garmin_profile: str = ""  # exercise profile whose owner wears the Garmin; others get no recovery data
     # Comma-separated host[:port] values allowed to reach /mcp besides localhost — empty means localhost only.
     mcp_allowed_hosts: str = ""
+    # When set, every /mcp request needs "Authorization: Bearer <key>".
+    mcp_api_key: str = ""
+    # Hostname /mcp is published to the internet under, e.g. by Tailscale Funnel. Requires mcp_api_key.
+    mcp_public_host: str = ""
 
     # "ignore" so a leftover ANTHROPIC_API_KEY in an older .env doesn't fail startup.
     model_config = {"env_file": ".env", "extra": "ignore"}

@@ -171,4 +171,28 @@ MCP_ALLOWED_HOSTS=homeserver:8001,homeserver.your-tailnet.ts.net:8001
 
 and point the Claude Desktop config at `http://homeserver:8001/mcp`, adding `--allow-http` to the `mcp-remote` args for a non-localhost `http://` URL.
 
-Neither the web app nor the endpoint has authentication, so keep them on your home network and Tailscale. Using it from claude.ai or the Claude mobile app (as a custom connector) needs a public HTTPS URL with auth, which isn't set up yet.
+The web app has no login, so keep it on your home network and Tailscale.
+
+### Using it from the Claude phone app
+
+Custom connectors are called from Anthropic's servers, so `/mcp` needs a public HTTPS address, protected by a key. [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) can publish that one path and leave the web app private.
+
+1. Add a key and the public hostname to the server's `.env`, then restart. The app won't start with a public hostname and no key.
+
+   ```bash
+   cd ~/AIPersonalTrainer
+   echo "MCP_API_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" >> .env
+   echo "MCP_PUBLIC_HOST=homeserver.your-tailnet.ts.net" >> .env
+   sudo systemctl restart personal-trainer
+   ```
+
+2. Publish only `/mcp`:
+
+   ```bash
+   sudo tailscale funnel --bg --set-path /mcp http://127.0.0.1:8001/mcp
+   ```
+
+3. On claude.ai, add a custom connector with the URL `https://homeserver.your-tailnet.ts.net/mcp`, sign-in method **API key**, sent as `Authorization: Bearer`. It then works in every Claude app on that account.
+4. Remove `personal-trainer` from `claude_desktop_config.json`. With a key set, the local entry is refused, and the connector replaces it.
+
+To revoke access, replace `MCP_API_KEY` and restart. To unpublish, run `sudo tailscale funnel --https=443 off`.
