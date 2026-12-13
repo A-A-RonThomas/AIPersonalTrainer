@@ -136,5 +136,6 @@ It programs and progresses lifting training only. It does **not** touch running/
 
 ## My stack / preferences
 - Python, FastAPI, SQLAlchemy/Alembic, Jinja2, Postgres.
+- Tests: `pytest` (`requirements-dev.txt`). They use a throwaway database with Hevy and Garmin blocked, so they can't touch real data. GitHub Actions runs them on every push, against Postgres. Add a case when fixing a rule.
 - Home server: Pop!_OS, systemd services, Tailscale, Docker.
 - Code-response preference: unless I explicitly ask for an explanation in the code, respond with just the generated code.

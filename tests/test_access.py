@@ -1,0 +1,113 @@
+"""Who can do what: the key on /mcp, the tools Claude sees, and the web pages."""
+
+import asyncio
+import json
+from datetime import date
+
+import pytest
+from fastapi.testclient import TestClient
+from mcp import Client
+from mcp.client import advertise
+from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
+
+import app.mcp_server.server as server
+from app import main
+from app.mcp_server.auth import RequireApiKey
+from app.services import health
+from conftest import approved_plan
+
+KEY = "k" * 43
+
+
+# The key
+
+@pytest.fixture
+def guarded():
+    inner = Starlette(routes=[Route("/mcp", lambda _: PlainTextResponse("in"), methods=["GET", "POST", "DELETE"])])
+    return TestClient(RequireApiKey(inner, KEY))
+
+
+def test_the_right_key_gets_in(guarded):
+    assert guarded.post("/mcp", headers={"Authorization": f"Bearer {KEY}"}).text == "in"
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "DELETE"])
+@pytest.mark.parametrize("headers", [
+    {}, {"Authorization": "Bearer "}, {"Authorization": f"Bearer {KEY[:-1]}"}, {"Authorization": f"Bearer {KEY}x"},
+    {"Authorization": f"Basic {KEY}"}, {"Host": "localhost:8001"},  # Host is whatever the caller says it is
+])
+def test_anything_else_does_not(guarded, method, headers):
+    assert guarded.request(method, "/mcp", headers=headers).status_code == 401
+
+
+def test_the_app_will_not_go_public_without_a_real_key(monkeypatch):
+    monkeypatch.setattr(main.settings, "mcp_public_host", "trainer.example")
+    with pytest.raises(RuntimeError, match="refusing"):
+        main._transport_security()
+    with pytest.raises(ValueError):
+        RequireApiKey(None, "short")
+
+
+# Claude's tools
+
+def with_client(run):
+    async def session():
+        async with Client(server.mcp, extensions=[advertise(EXTENSION_ID, {"mimeTypes": [APP_MIME_TYPE]})]) as client:
+            return await run(client)
+    return asyncio.run(session())
+
+
+def text(result):
+    return "\n".join(c.text for c in result.content if c.type == "text")
+
+
+def test_tools_that_write_to_hevy_are_hidden_from_the_model():
+    async def run(client):
+        return (await client.list_tools()).tools
+    app_only = {t.name for t in with_client(run) if ((t.meta or {}).get("ui") or {}).get("visibility") == ["app"]}
+    assert app_only == {"approve_week", "switch_workout"}
+
+
+def test_a_week_from_plan_to_approval(db, hevy, set_today, monkeypatch):
+    set_today(2026, 12, 12)
+    monkeypatch.setattr(health, "recovery_for_plan", lambda _: {"status": "normal"})
+
+    async def run(client):
+        async def call(name, **args):
+            result = await client.call_tool(name, args)
+            assert not result.is_error, text(result)
+            return result
+
+        menu = json.loads(text(await call("prepare_week")))
+        picks = {d["day_of_week"]: {s["slot"]: s["options"][0]["template_id"] for s in d["slots"]} for d in menu["days"]}
+        coaching = json.loads(text(await call("choose_exercises", plan_id=menu["plan_id"], picks=picks)))
+        loads = {c["exercise_template_id"]: 52 for c in coaching["cold_start"]}
+        card = (await call("finalize_week", plan_id=menu["plan_id"], cold_start_loads=loads, trainer_notes="Go.")).structured_content
+        assert {e["load_lbs"] for d in card["days"] for e in d["exercises"]} == {50}
+        assert hevy.calls == []
+        approved = await call("approve_week", plan_id=menu["plan_id"], revision=card["revision"])
+        assert approved.structured_content["status"] == "approved"
+    with_client(run)
+    assert len(hevy.calls) == 4
+
+
+# The web pages
+
+def test_pages_load_and_the_today_page_can_switch(db, hevy, set_today, monkeypatch):
+    set_today(2026, 12, 13)
+    monkeypatch.setattr(health, "recovery_last_night", lambda _: {"status": "unavailable", "reason": "Garmin is down."})
+    web = TestClient(main.app)
+    assert "No approved week" in web.get("/today").text
+
+    plan = approved_plan(db, 4, date(2026, 12, 13), {"sunday": ("upper", {"bicep-1": (3, 10, 50)})})
+    for path in ("/", "/today", "/today?day=tuesday", f"/plan/{plan.id}", "/setup", "/exercises", "/weight"):
+        assert web.get(path).status_code == 200, path
+
+    url, revision = f"/today/{plan.id}/sunday", server.planning.plan_revision(plan)
+    assert web.post(url, data={"version": "lighter", "revision": "stale"}).status_code == 400
+    assert hevy.calls == []
+    assert web.post(url, data={"version": "lighter", "revision": revision}, follow_redirects=False).status_code == 303
+    assert hevy.titles == [("PUT", "W4 Upper (light) — Dec 13")]

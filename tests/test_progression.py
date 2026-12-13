@@ -1,0 +1,78 @@
+"""What the engine prescribes next, given what was planned and what was done."""
+
+from datetime import date
+
+import pytest
+
+from app.engine.evaluation import evaluate_exercise, evaluate_exercise_with_alternatives
+from app.models import ExerciseHistory
+
+
+def session(sets, week=1):
+    return ExerciseHistory(
+        exercise_template_id="x", exercise_name="x", slot="s", week_number=week, workout_date=date(2026, 11, week * 7),
+        sets_data=[{"reps": r, "load_lbs": lbs, "completed": True} for r, lbs in sets],
+    )
+
+
+def decide(*sessions, goal="hypertrophy", planned=None):
+    """planned: (reps, lbs) the approved plans prescribed, every week."""
+    rx = {(s.week_number, "x"): planned for s in sessions} if planned else {}
+    d = evaluate_exercise("x", "s", list(sessions), goal, rx)
+    return d.action, d.new_sets, d.new_reps, d.new_load_lbs
+
+
+@pytest.mark.parametrize("goal, sets, expected", [
+    ("hypertrophy", [(8, 100)] * 3, ("progress_reps", 3, 9, 100)),
+    ("hypertrophy", [(12, 100)] * 3, ("progress_load", 3, 6, 105)),
+    ("strength", [(6, 200)] * 5, ("progress_load", 5, 4, 205)),
+    ("endurance", [(20, 50)] * 3, ("add_set", 4, 12, 50)),  # load never climbs under endurance
+    ("endurance", [(20, 50)] * 5, ("hold", 5, 20, 50)),
+])
+def test_clean_session_progresses_by_the_goals_scheme(goal, sets, expected):
+    assert decide(session(sets), goal=goal) == expected
+
+
+def test_first_miss_holds():
+    assert decide(session([(8, 205), (7, 205), (6, 205)]), planned=(8, 205)) == ("hold", 3, 8, 205)
+
+
+def test_second_miss_in_a_row_deloads():
+    misses = session([(8, 205), (7, 205), (6, 205)], week=1), session([(8, 205), (7, 205), (7, 205)], week=2)
+    assert decide(*misses, planned=(8, 205)) == ("deload", 3, 6, 185)
+
+
+def test_a_clean_session_between_misses_resets_the_count():
+    missed, clean = [(8, 205), (8, 205), (7, 205)], [(8, 205)] * 3
+    assert decide(session(missed, 1), session(clean, 2), session(missed, 3), planned=(8, 205))[0] == "hold"
+
+
+def test_dropping_the_weight_on_two_sets_deloads_immediately():
+    assert decide(session([(8, 200), (8, 180), (8, 160)]), planned=(8, 200)) == ("deload", 3, 6, 180)
+
+
+def test_extra_reps_on_one_set_do_not_inflate_the_target():
+    """Hevy doesn't record targets. Without the plan's, 6/6/10 read as a clean 10-rep week."""
+    assert decide(session([(6, 205), (6, 205), (10, 205)]), planned=(6, 205)) == ("progress_reps", 3, 7, 205)
+
+
+@pytest.mark.parametrize("done, planned, expected", [
+    ((6, 225), (8, 205), ("progress_reps", 3, 7, 225)),
+    ((12, 50), (6, 55), ("progress_load", 3, 6, 55)),
+])
+def test_a_different_weight_than_planned_builds_from_the_weight_lifted(done, planned, expected):
+    assert decide(session([done] * 3), planned=planned) == expected
+
+
+def test_switching_to_a_higher_rep_goal_cuts_load_once():
+    assert decide(session([(5, 200)] * 5)) == ("transition", 5, 6, 140)
+
+
+@pytest.mark.parametrize("sets, action, choices", [
+    ([(8, 100)] * 3, "progress_reps", {"hold", "deload"}),
+    ([(8, 100), (7, 100), (8, 100)], "hold", {"deload"}),
+    ([(8, 100), (8, 90), (8, 80)], "deload", set()),
+])
+def test_claude_is_only_offered_more_conservative_options(sets, action, choices):
+    decision, alternatives = evaluate_exercise_with_alternatives("x", "s", [session(sets)], "hypertrophy", {(1, "x"): (8, 100)})
+    assert decision.action == action and set(alternatives) == choices

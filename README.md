@@ -1,18 +1,57 @@
 # AI Personal Trainer
 
-A weekly workout-programming service on an Upper/Lower or Push/Pull/Legs skeleton. It evaluates last week's lifts from Hevy, builds next week's plan, lets you review and edit it in a chat, then pushes the approved plan to Hevy as routines.
+[![Tests](https://github.com/A-A-RonThomas/AIPersonalTrainer/actions/workflows/tests.yml/badge.svg)](https://github.com/A-A-RonThomas/AIPersonalTrainer/actions/workflows/tests.yml)
 
-All progression math (sets, reps, loads, deloads) is done by a deterministic engine. Claude handles exercise selection, reading your notes, a downgrade-only review of the engine's decisions, and the explanation. Claude runs in **Claude Desktop on a Claude Pro (or higher) subscription** through an MCP server built into this app, so there's no Anthropic API key and no API credits.
+A personal trainer I talk to in the Claude app on my phone. It looks at what I actually lifted last week, plans the next one, and sends the workouts to [Hevy](https://hevy.com), the app I log them in. After a bad night's sleep, it offers me a lighter day.
+
+I built it for myself and use it for my own training.
+
+<img src="docs/images/week-card.png" width="600" alt="A week's plan drawn as a card in a Claude chat: each exercise with sets, reps, and weight, what changed since last week, and an Approve button">
+
+*Sample data. The card appears right in the chat.*
+
+## Who decides what
+
+Language models are good at reading "my left shoulder's cranky" and bad at being trusted with the same arithmetic every week, so the work is split:
+
+| | Decides | Can't |
+|---|---|---|
+| **The engine** (plain Python) | Every set, rep, and weight, from logged results | Read notes |
+| **Claude** | Which exercises, how to respond to notes, whether to hold back | Set a number, or make anything harder than the engine allows |
+| **Me** | Whether a plan goes to Hevy | |
+
+Claude picks from menus the engine builds, and anything off-menu is rejected. The tools that write to Hevy are hidden from Claude altogether. Only my tap on a card can run them, and only if the plan still matches what that card shows.
+
+```mermaid
+flowchart LR
+    Me([Me]) <-->|chat| Claude[Claude app]
+    Claude <-->|MCP tools| App
+    Me -->|Approve button| App
+    subgraph App[This app, on my home server]
+        Menu[Checks Claude's choices] --> Engine[Progression engine]
+        Engine <--> DB[(Postgres)]
+    end
+    Hevy[Hevy: logged workouts] --> App
+    Garmin[Garmin: sleep, HRV, resting HR] --> App
+    App -->|only after approval| Routines[Hevy: next routines]
+```
 
 ## How it works
 
-1. In Claude Desktop, pick **+ → Plugins → Plan next week** (or just say "plan next week"), with any notes like "left shoulder's cranky".
-2. Claude calls the app's tools: it syncs your Hevy history, picks exercises from your enabled pool, and reviews the engine's proposed progressions.
-3. The week appears in the chat as a card: days, exercises, sets × reps @ load, and what changed from last week.
-4. Ask for changes in the chat ("swap the barbell rows", "move Thursday to Friday"). The card is redrawn.
-5. Click **Approve & push to Hevy** on the card. This is the only thing that writes to Hevy, and Claude can't trigger it.
+**Each week:**
 
-The web app handles settings and history: program setup (goal, schedule, days per week), exercise opt-outs and profiles, weight tracking, and read-only plan pages.
+1. I ask Claude to plan next week, with any notes ("bored of barbell rows").
+2. It syncs my Hevy history, picks exercises, and reviews the progressions the engine proposes.
+3. The week appears as a card. I ask for changes in the chat ("move Thursday to Friday") until I'm happy with it.
+4. I tap **Approve & push to Hevy**.
+
+**Each morning,** I can ask how I recovered. Claude compares last night with my own last four weeks, and if it was rough, asks whether I want the lighter version: same weights, one set fewer per lift. Lighter days don't count for or against progression.
+
+<img src="docs/images/morning-check.png" width="380" alt="The morning check card: last night's sleep, HRV, and resting heart rate next to normal, then the planned and lighter versions of the day's workout">
+
+There's also a small web app for settings (goal, schedule, which exercises are available), weight tracking, and past plans.
+
+**Built with** Python, FastAPI, SQLAlchemy, Postgres, and the MCP Python SDK. Claude runs on a regular Claude subscription, so there's no Anthropic API key and no per-use cost.
 
 ## Prerequisites
 
@@ -20,16 +59,16 @@ The web app handles settings and history: program setup (goal, schedule, days pe
 - PostgreSQL
 - [Hevy Pro](https://hevy.com) account (API key from hevy.com/settings?developer)
 - Optional: a Garmin watch and a [Garmin Personal API key](https://connect.garmin.com/app/settings/personalApiToken)
-- Claude Desktop with a Claude Pro, Max, or Team plan
-- Node.js (Claude Desktop launches the `mcp-remote` bridge through `npx`)
+- A Claude plan that supports custom connectors
+- Only for a local Claude Desktop connection: Node.js, for the `mcp-remote` bridge
 
 ## Setup
 
 ### 1. Clone and create a virtual environment
 
 ```bash
-git clone <repo-url>
-cd personal-trainer
+git clone https://github.com/A-A-RonThomas/AIPersonalTrainer.git
+cd AIPersonalTrainer
 python -m venv venv
 source venv/bin/activate  # Windows: venv\Scripts\Activate.ps1
 ```
@@ -53,10 +92,9 @@ DATABASE_URL=postgresql://user:password@localhost/personal_trainer
 HEVY_API_KEY=your_hevy_api_key_here
 GARMIN_API_KEY=
 GARMIN_PROFILE=
-MCP_ALLOWED_HOSTS=
 ```
 
-`postgresql://` URLs are automatically switched to the `psycopg` (v3) driver. Leave `MCP_ALLOWED_HOSTS` empty when running locally; see [Running on the home server](#running-on-the-home-server).
+`postgresql://` URLs are automatically switched to the `psycopg` (v3) driver. Leave the `MCP_` settings empty when running locally; see [Running on the home server](#running-on-the-home-server).
 
 ### 4. Create the database and run migrations
 
@@ -73,9 +111,11 @@ uvicorn app.main:app --reload
 
 The web app runs at `http://localhost:8000` and the MCP endpoint at `http://localhost:8000/mcp`. On first run, open the web app and complete **Setup** (goal, schedule, training days, cold start from your Hevy history).
 
-### 6. Connect Claude Desktop
+### 6. Connect Claude
 
-Add the server to Claude Desktop's `claude_desktop_config.json`:
+To use it from your phone and every other Claude app, follow [Using it from the Claude phone app](#using-it-from-the-claude-phone-app).
+
+To try it on one computer without publishing anything, add the server to Claude Desktop's `claude_desktop_config.json`:
 
 ```json
 {
@@ -97,11 +137,23 @@ Where the file lives:
 
 Fully quit Claude Desktop (from the system tray / menu bar, not just the window) and reopen it. Its log (`main.log` in the Claude logs folder) should say `Connected to personal-trainer`. The app must be running whenever Claude Desktop starts, or the server won't connect until you restart Claude Desktop.
 
+### 7. Run the tests (optional)
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+They use a temporary database and made-up workouts, with Hevy and Garmin blocked. GitHub runs them on every push, against Postgres.
+
 ## Usage
 
-| In Claude Desktop | What happens |
+Ask in plain words, or use the prompts in Claude Desktop's + menu:
+
+| Prompt | What happens |
 |---|---|
 | **Plan next week** prompt (profile, notes) | Syncs Hevy, evaluates last week, builds the plan, shows the card |
+| **Morning check** prompt | Compares last night with your normal and shows today's workout, planned and lighter |
 | **Show this week** prompt | Redraws the current week as a card |
 | **Change this week** prompt, or just ask | Swaps exercises or moves days, then redraws the card |
 | **Approve** on the card | Pushes the week to Hevy (with a confirm step) |
@@ -123,7 +175,7 @@ Garmin keys last a year at most. When yours expires, create a new one and update
 
 ### Morning check: going lighter after a bad night (optional, needs Garmin)
 
-Sync your watch with Garmin Connect, then pick **Morning check** from Claude Desktop's + menu. Claude compares last night's sleep, HRV, and resting heart rate with your previous 28 days. If recovery was bad, it asks whether you want an easier day.
+Sync your watch with Garmin Connect, then ask Claude for your morning check. Claude compares last night's sleep, HRV, and resting heart rate with your previous 28 days. If recovery was bad, it asks whether you want an easier day.
 
 The lighter version keeps the same weights and reps with one set fewer per lift. To switch, click **Use the lighter version** on the card, or open `/today` in the web app (handy on a phone). Only that day's Hevy routine changes, and you can switch back. The routine is marked `(light)`; keep that in the title, because it's how the app knows not to count the session for or against your progression.
 
@@ -169,7 +221,7 @@ sudo systemctl restart personal-trainer
 MCP_ALLOWED_HOSTS=homeserver:8001,homeserver.your-tailnet.ts.net:8001
 ```
 
-and point the Claude Desktop config at `http://homeserver:8001/mcp`, adding `--allow-http` to the `mcp-remote` args for a non-localhost `http://` URL.
+and point a local Claude Desktop config at `http://homeserver:8001/mcp`, adding `--allow-http` to the `mcp-remote` args for a non-localhost `http://` URL.
 
 The web app has no login, so keep it on your home network and Tailscale.
 
