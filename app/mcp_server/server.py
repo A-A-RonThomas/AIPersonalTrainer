@@ -29,12 +29,19 @@ from app.services import health, planning
 from app.services.planning import PlanningError
 
 WEEK_UI = "ui://trainer/week.html"
+DAY_UI = "ui://trainer/day.html"
 
 apps = Apps()
 apps.add_html_resource(
     WEEK_UI,
     (Path(__file__).parent / "week_view.html").read_text(encoding="utf-8"),
     title="Training week",
+    prefers_border=True,
+)
+apps.add_html_resource(
+    DAY_UI,
+    (Path(__file__).parent / "day_view.html").read_text(encoding="utf-8"),
+    title="Today's workout",
     prefers_border=True,
 )
 
@@ -67,6 +74,23 @@ def _week_result(db, plan, lead: str = "") -> CallToolResult:
     """Card data in structuredContent (UI only); a text summary in content for the model."""
     view = planning.plan_view(db, plan)
     text = (lead + "\n\n" if lead else "") + planning.plan_text(view)
+    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=view)
+
+
+def _day_result(plan, day_of_week: str, last_night: dict | None, lead: str = "") -> CallToolResult:
+    workout = None
+    if plan:
+        workout = planning.day_options(plan, day_of_week)
+        day_date = workout.pop("date")
+        workout["date_label"] = f"{day_date:%b} {day_date.day}"
+    view = {
+        "plan_id": plan.id if plan else None,
+        "revision": planning.plan_revision(plan) if plan else None,
+        "unpushed_changes": bool(plan and plan.plan_json.get("_unpushed_changes")),
+        "workout": workout,
+        "last_night": last_night,
+    }
+    text = (lead + "\n" if lead else "") + _json({k: view[k] for k in ("workout", "last_night")})
     return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=view)
 
 
@@ -214,6 +238,18 @@ def move_workout(plan_id: int, from_day: str, to_day: str) -> str:
         return f"Moved. Week is now: {layout}."
 
 
+def get_todays_workout() -> CallToolResult:
+    """Today's workout from the approved week, its pre-computed lighter version, and how last
+    night's recovery (sleep, HRV, resting heart rate) compares with the user's normal, drawn as a card.
+    Use it for a morning check or when the user asks whether to go lighter today. The user switches
+    with the button on the card; you can't."""
+    today = date.today()
+    with _db() as db:
+        plan = planning.current_plan(db, today)
+        profile = (plan.plan_json.get("_generation") or {}).get("profile") if plan else None
+        return _day_result(plan, today.strftime("%A").lower(), health.recovery_last_night(profile))
+
+
 def get_daily_health(start_date: str = "", end_date: str = "") -> str:
     """The user's own Garmin data per day: steps, calories burned (total/active/resting), sleep,
     HRV, resting heart rate, stress, and body battery. Not just for training: use it for any
@@ -243,19 +279,33 @@ def approve_week(plan_id: int, revision: str) -> CallToolResult:
         return _week_result(db, plan, "Approved and pushed to Hevy by the user.")
 
 
-def _register(fn: Callable, *, ui: bool = False, app_only: bool = False, annotations: ToolAnnotations = EDIT):
+def switch_workout(plan_id: int, day_of_week: str, version: str, revision: str) -> CallToolResult:
+    """Switch one day to its lighter version ("lighter") or back ("planned") and update that day's
+    Hevy routine. App-only: called by the card's button, never by the model."""
+    if version not in ("lighter", "planned"):
+        raise PlanningError("version must be 'lighter' or 'planned'.")
+    with _db() as db:
+        plan = planning.set_day_eased(
+            db, HevyClient(settings.hevy_api_key), planning.get_plan(db, plan_id), day_of_week, version == "lighter", revision,
+        )
+        return _day_result(plan, day_of_week, None, f"The user switched to the {version} workout; Hevy is updated.")
+
+
+def _register(fn: Callable, *, ui: str = "", app_only: bool = False, annotations: ToolAnnotations = EDIT):
     wrapped = _tool_errors(fn)
     if ui:
-        apps.tool(resource_uri=WEEK_UI, visibility=["app"] if app_only else None, annotations=annotations)(wrapped)
+        apps.tool(resource_uri=ui, visibility=["app"] if app_only else None, annotations=annotations)(wrapped)
     else:
         mcp.tool(annotations=annotations)(wrapped)
 
 
 # UI tools belong to the Apps extension and must be registered before the server collects it.
-_register(finalize_week, ui=True)
-_register(show_week, ui=True, annotations=READ_ONLY)
-_register(approve_week, ui=True, app_only=True,
-          annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
+_register(finalize_week, ui=WEEK_UI)
+_register(show_week, ui=WEEK_UI, annotations=READ_ONLY)
+_register(get_todays_workout, ui=DAY_UI, annotations=READ_ONLY)
+for _fn, _ui in ((approve_week, WEEK_UI), (switch_workout, DAY_UI)):
+    _register(_fn, ui=_ui, app_only=True,
+              annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
 
 mcp = MCPServer(
     "personal-trainer",
@@ -276,6 +326,15 @@ def plan_next_week(profile: str = "", notes: str = "") -> str:
         f"My notes for this week: {notes.strip() or 'none'}. "
         "Follow the weekly flow: prepare_week, choose_exercises, then finalize_week to draw the card. "
         "Don't ask me anything else unless a tool requires it."
+    )
+
+
+@mcp.prompt(title="Morning check", description="Check last night's recovery and whether to go lighter today. Sync your watch first.")
+def morning_check(feeling: str = "") -> str:
+    return (
+        "I've synced my watch. Check last night's recovery and today's workout with get_todays_workout. "
+        f"How I feel: {feeling.strip() or 'not said'}. "
+        "If my sleep or recovery was bad, ask me whether I want the easier version today."
     )
 
 

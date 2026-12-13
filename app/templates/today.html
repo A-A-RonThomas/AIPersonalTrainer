@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}Today{% endblock %}
+{% block content %}
+{% if not plan %}
+<div class="card"><p>No approved week covers today. Plan one in Claude Desktop.</p></div>
+{% else %}
+
+<div class="meta-row">
+  {% for d in days %}
+  <a href="/today?day={{ d.day_of_week }}" class="btn {{ 'btn-primary' if d.day_of_week == options.day_of_week else 'btn-ghost' }}">{{ d.day_of_week[:3] | capitalize }}</a>
+  {% endfor %}
+</div>
+
+{% if recovery %}
+<div class="card">
+  <div class="card-header">Last night</div>
+  {% if recovery.status == "unavailable" %}
+    <p>{{ recovery.reason }}</p>
+  {% else %}
+    <p style="margin-bottom:0.75rem;">
+      {% if recovery.status == "low" %}Recovery looks low. Consider the lighter version.
+      {% elif recovery.status == "mixed" %}One sign is off. Go by how you feel.
+      {% elif recovery.status == "normal" %}Looks normal for you.
+      {% else %}Not enough data for last night yet. Sync your watch and reload.{% endif %}
+    </p>
+    <table class="exercise-table">
+      <thead><tr><th></th><th>Last night</th><th>Your normal</th></tr></thead>
+      <tbody>
+      {% for key, label, unit in [("sleep_hours", "Sleep", " h"), ("hrv_ms", "HRV", " ms"), ("resting_hr", "Resting HR", " bpm")] %}
+        {% set m = recovery.metrics[key] %}
+        <tr>
+          <td>{{ label }}</td>
+          <td>{{ m.last_night ~ unit if m.last_night is not none else "—" }}</td>
+          <td>{{ m.normal ~ unit if m.normal is not none else "—" }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+</div>
+{% endif %}
+
+<div class="card">
+  <div class="card-header">
+    {{ options.day_of_week | capitalize }} {{ options.date.strftime("%b") }} {{ options.date.day }}
+    <span class="badge badge-{{ options.type }}">{{ options.type }}</span>
+    {% if options.eased %}<span class="badge badge-draft">lighter</span>{% endif %}
+  </div>
+  {% if not options.exercises %}
+    <p>Rest day. Pick a workout above to see it.</p>
+  {% else %}
+    <table class="exercise-table">
+      <thead><tr><th>Exercise</th><th>Planned</th><th>Lighter</th></tr></thead>
+      <tbody>
+      {% for ex in options.exercises %}
+        <tr>
+          <td><div class="exercise-name">{{ ex.name }}</div><div class="slot-label" style="color:#999;">{{ ex.load_lbs ~ " lbs" if ex.load_lbs else "no set load" }}</div></td>
+          <td style="white-space:nowrap;{% if options.eased %}color:#888;{% endif %}">{{ ex.planned_sets }} × {{ ex.reps }}</td>
+          <td style="white-space:nowrap;{% if not options.eased %}color:#888;{% endif %}">{{ ex.lighter_sets }} × {{ ex.reps }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% if unpushed %}
+    <p style="margin-top:1rem;">This week has edits that aren't in Hevy yet. <a href="/plan/{{ plan.id }}">Push those first</a>.</p>
+    {% else %}
+    <form method="post" action="/today/{{ plan.id }}/{{ options.day_of_week }}" style="margin-top:1.25rem;"
+          onsubmit="const b=this.querySelector('button'); b.disabled=true; b.textContent='Updating Hevy…';">
+      <input type="hidden" name="revision" value="{{ revision }}">
+      <input type="hidden" name="version" value="{{ 'planned' if options.eased else 'lighter' }}">
+      <button type="submit" class="btn {{ 'btn-ghost' if options.eased else 'btn-success' }}" style="width:100%;padding:0.9rem;font-size:1rem;">
+        {{ "Go back to the planned workout" if options.eased else "Use the lighter version" }}
+      </button>
+    </form>
+    <p style="margin-top:0.75rem;color:#999;font-size:0.85rem;">
+      {% if options.eased %}Hevy has the lighter version. It won't count for or against your progression.
+      {% else %}Hevy has the planned workout. Switching updates this one routine, and the session won't count for or against your progression.{% endif %}
+    </p>
+    {% endif %}
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

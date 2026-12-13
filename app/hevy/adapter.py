@@ -9,6 +9,10 @@ import httpx
 
 from app.engine.split import date_of
 
+# Marks a routine as the lighter version. Workouts keep their routine's title, which is how
+# the sync knows a session was eased.
+LIGHT_MARK = "(light)"
+
 HEVY_BASE = "https://api.hevyapp.com/v1"
 
 
@@ -126,7 +130,8 @@ class HevyClient:
         date_str = f"{day_date.strftime('%b')} {day_date.day}"  # e.g. "Jun 16"
 
         day_type = day["type"].capitalize()
-        title = f"W{plan['week_number']} {day_type} — {date_str}"
+        light = f" {LIGHT_MARK}" if day.get("eased") else ""
+        title = f"W{plan['week_number']} {day_type}{light} — {date_str}"
 
         def _to_hevy_set(s: dict) -> dict:
             if s.get("duration_minutes") is not None:
@@ -165,15 +170,16 @@ class HevyClient:
         for day in plan["days"]:
             if day["type"] == "rest":
                 continue
-            routine = self._day_to_routine(day, plan)
             day_key = day["day_of_week"]
-            existing_id = routine_ids.get(day_key)
-            if existing_id:
-                try:
-                    result = self.update_routine(existing_id, routine)
-                except HevyNotFound:
-                    result = self.create_routine(routine)
-            else:
-                result = self.create_routine(routine)
-            results.append({"day": day_key, "result": result})
+            results.append({"day": day_key, "result": self.push_day(day, plan, routine_ids.get(day_key))})
         return results
+
+    def push_day(self, day: dict, plan: dict, routine_id: str | None) -> dict:
+        """Update the day's routine, or create it if there isn't one (any more)."""
+        routine = self._day_to_routine(day, plan)
+        if routine_id:
+            try:
+                return self.update_routine(routine_id, routine)
+            except HevyNotFound:
+                pass
+        return self.create_routine(routine)

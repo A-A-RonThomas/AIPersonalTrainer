@@ -63,6 +63,18 @@ starting load or review choice; it redraws too). Don't draw a card per edit: old
 and can no longer approve. Edits to an approved week show a "Push changes to Hevy" button.
 finalize_week merges — omitted keys keep their current values.
 
+Morning check ("how did I sleep?", "should I go lighter today?"): call get_todays_workout. The user
+syncs their watch by hand first, so if last_night is "unknown", ask them to sync it and tell you when
+it's done, then call again. Reply in a sentence or two:
+- "low": say what's off and ask whether they want the easier version today.
+- "mixed": mention the one sign and ask how they feel; offer the easier version if they feel it.
+- "normal": tell them to train as planned, unless they say they feel unwell.
+- "unavailable": go by how they feel.
+Pain outranks the numbers. On a rest day, just report the recovery. The lighter version is fixed by the
+engine: same weights and reps, one set fewer per lift, and it doesn't count for or against
+progression. YOU CANNOT SWITCH IT. If they say yes, point them to the "Use the lighter version"
+button on the card; it updates Hevy.
+
 get_daily_health is also for conversations that have nothing to do with planning workouts (e.g. meal
 planning that needs steps or calories burned). Just call it there; don't start the weekly flow.
 

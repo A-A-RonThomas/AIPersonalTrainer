@@ -121,6 +121,12 @@ Set `GARMIN_API_KEY`, and set `GARMIN_PROFILE` to the exercise profile of whoeve
 
 Garmin keys last a year at most. When yours expires, create a new one and update `.env`; until then planning carries on without recovery data.
 
+### Morning check: going lighter after a bad night (optional, needs Garmin)
+
+Sync your watch with Garmin Connect, then pick **Morning check** from Claude Desktop's + menu. Claude compares last night's sleep, HRV, and resting heart rate with your previous 28 days. If recovery was bad, it asks whether you want an easier day.
+
+The lighter version keeps the same weights and reps with one set fewer per lift. To switch, click **Use the lighter version** on the card, or open `/today` in the web app (handy on a phone). Only that day's Hevy routine changes, and you can switch back. The routine is marked `(light)`; keep that in the title, because it's how the app knows not to count the session for or against your progression.
+
 ### How progression is decided
 
 - Each logged set is scored against the reps the approved plan prescribed that week.

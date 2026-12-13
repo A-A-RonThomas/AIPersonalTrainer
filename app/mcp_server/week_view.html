@@ -137,7 +137,7 @@
   }
 
   function dayCard(d, hasLast) {
-    let html = `<div class="day"><h3><span>${cap(d.day_of_week)} ${esc(d.date)}</span><span class="type">${esc(d.type)}</span></h3>`;
+    let html = `<div class="day"><h3><span>${cap(d.day_of_week)} ${esc(d.date)}</span><span class="type">${esc(d.type)}${d.eased ? " · lighter" : ""}</span></h3>`;
     let prev = undefined;
     for (const e of d.exercises) {
       if (e.superset_id !== prev) {

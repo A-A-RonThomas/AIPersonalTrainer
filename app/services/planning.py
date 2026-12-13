@@ -19,6 +19,7 @@ import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
+import httpx
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
@@ -27,7 +28,7 @@ from app.engine.evaluation import Prescriptions, build_eval_map, planned_reps
 from app.engine.progression import ProgressionDecision, get_scheme, round5
 from app.engine.skeleton import ANCHOR_SLOTS, DAY_TYPE_SLOTS, SUPERSET_PAIRS
 from app.engine.split import DAYS_OF_WEEK, date_of, labeled_split, week_start
-from app.hevy.adapter import HevyClient
+from app.hevy.adapter import LIGHT_MARK, HevyClient
 from app.models import ExerciseHistory, ExerciseProfile, ExerciseTemplate, ProgramState, WeeklyPlan
 
 PROGRESSION_ACTIONS = {"progress_reps", "add_set", "progress_load"}
@@ -98,7 +99,10 @@ def enabled_pool(db: Session) -> dict[str, list[dict]]:
 
 
 def history_for(db: Session, week_number: int) -> list[ExerciseHistory]:
-    return db.query(ExerciseHistory).filter(ExerciseHistory.week_number >= week_number - HISTORY_WEEKS).all()
+    """Eased sessions are left out: fewer sets on a bad day says nothing for or against progressing."""
+    return db.query(ExerciseHistory).filter(
+        ExerciseHistory.week_number >= week_number - HISTORY_WEEKS, ExerciseHistory.eased.is_(False),
+    ).all()
 
 
 def prescriptions_for(db: Session) -> Prescriptions:
@@ -161,7 +165,9 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int = 5) -> 
             if workout_date < cutoff:
                 done = True
                 break
-            wn = _week_num(workout_date, workout.get("title") or "")
+            title = workout.get("title") or ""
+            wn = _week_num(workout_date, title)
+            eased = bool(ROUTINE_TITLE_WEEK.match(title)) and LIGHT_MARK in title
             for ex in workout.get("exercises", []):
                 tid = ex.get("exercise_template_id", "")
                 slot = template_slot_map.get(tid)
@@ -183,6 +189,7 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int = 5) -> 
                 if existing:
                     existing.week_number = wn
                     existing.workout_date = workout_date
+                    existing.eased = eased
                     existing.sets_data = sets_data
                     flag_modified(existing, "sets_data")
                 else:
@@ -194,6 +201,7 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int = 5) -> 
                         week_number=wn,
                         sets_data=sets_data,
                         hevy_workout_id=workout.get("id"),
+                        eased=eased,
                     ))
                     synced += 1
         page += 1
@@ -348,6 +356,25 @@ def _assign_supersets(day: dict) -> None:
     day["exercises"] = [ex for sid in sorted(grouped) for ex in grouped[sid]] + solo
 
 
+def lighter_sets(sets: list[dict]) -> list[dict]:
+    """Same weight and reps, one set fewer (never below one)."""
+    return sets[:max(1, len(sets) - 1)]
+
+
+def _restore_full(day: dict) -> None:
+    for ex in day["exercises"]:
+        ex["sets"] = ex.pop("_full_sets", ex["sets"])
+
+
+def _apply_easing(day: dict) -> None:
+    """Expects full sets in place. Keeps them alongside so the day can be switched back."""
+    for ex in day["exercises"]:
+        ex.pop("_full_sets", None)
+        if day.get("eased"):
+            ex["_full_sets"] = ex["sets"]
+            ex["sets"] = lighter_sets(ex["sets"])
+
+
 def rebuild(db: Session, plan_json: dict) -> EvalContext:
     """Recompute every set prescription from the engine + stored Claude inputs. Mutates plan_json."""
     ctx = EvalContext(db, plan_json)
@@ -373,6 +400,7 @@ def rebuild(db: Session, plan_json: dict) -> EvalContext:
                 if tid in loads:
                     for s in ex["sets"]:
                         s["load_lbs"] = loads[tid]
+        _apply_easing(day)
         _assign_supersets(day)
     return ctx
 
@@ -594,6 +622,7 @@ def move_workout(db: Session, plan: WeeklyPlan, from_day: str, to_day: str) -> W
         raise PlanningError("Both days are rest days — nothing to move.")
     a["type"], b["type"] = b["type"], a["type"]
     a["exercises"], b["exercises"] = b["exercises"], a["exercises"]
+    a["eased"], b["eased"] = bool(b.get("eased")), bool(a.get("eased"))
     rebuild(db, plan_json)
     _save(db, plan, plan_json)
     return plan
@@ -673,6 +702,76 @@ def approve_and_push(db: Session, hevy: HevyClient, plan: WeeklyPlan, revision: 
 
 
 # ------------------------------------------------------------------ #
+# Easing a single day                                                  #
+# ------------------------------------------------------------------ #
+
+def current_plan(db: Session, on: date) -> WeeklyPlan | None:
+    """The approved plan covering a date; the latest one if a week was re-planned."""
+    return (
+        db.query(WeeklyPlan)
+        .filter(WeeklyPlan.status == "approved", WeeklyPlan.start_date <= on, WeeklyPlan.start_date > on - timedelta(days=7))
+        .order_by(desc(WeeklyPlan.start_date), desc(WeeklyPlan.week_number))
+        .first()
+    )
+
+
+def day_options(plan: WeeklyPlan, day_of_week: str) -> dict:
+    """A day's planned and lighter prescriptions side by side."""
+    day = next((d for d in plan.plan_json["days"] if d["day_of_week"] == day_of_week), None)
+    if not day:
+        raise PlanningError(f"Day must be one of {DAYS_OF_WEEK}.")
+    exercises = []
+    for ex in day.get("exercises", []):
+        full = ex.get("_full_sets") or ex["sets"]
+        exercises.append({
+            "name": ex["name"], "reps": full[0]["reps"], "load_lbs": full[0]["load_lbs"],
+            "planned_sets": len(full), "lighter_sets": len(lighter_sets(full)),
+        })
+    return {
+        "day_of_week": day_of_week,
+        "date": date_of(plan.start_date, day_of_week),
+        "type": day["type"],
+        "eased": bool(day.get("eased")),
+        "exercises": exercises,
+    }
+
+
+def set_day_eased(
+    db: Session, hevy: HevyClient, plan: WeeklyPlan, day_of_week: str, eased: bool, revision: str,
+) -> WeeklyPlan:
+    """Switch one day of an approved week to its lighter version (or back) and update only that
+    day's Hevy routine. Writes to Hevy, so it's reached solely from a user click on the Today page."""
+    if revision != plan_revision(plan):
+        raise PlanningError("This is out of date because the plan changed. Open today's workout again.")
+    if plan.status != "approved":
+        raise PlanningError("This week isn't approved yet.")
+    if plan.plan_json.get("_unpushed_changes"):
+        raise PlanningError("This week has edits that aren't in Hevy yet. Push those first.")
+    plan_json = _copy(plan)
+    day = next((d for d in lifting_days(plan_json) if d["day_of_week"] == day_of_week), None)
+    if not day:
+        raise PlanningError(f"{day_of_week} is not a lifting day on this plan.")
+    if bool(day.get("eased")) == eased:
+        return plan
+
+    _restore_full(day)
+    day["eased"] = eased
+    _apply_easing(day)
+
+    ids = plan_json.setdefault("hevy_routine_ids", {})
+    try:
+        result = hevy.push_day(day, plan_json, ids.get(day_of_week))
+    except (ValueError, httpx.HTTPError) as e:
+        raise PlanningError(f"Hevy didn't accept the update, so nothing changed here. ({e})") from e
+    ids[day_of_week] = _routine_id(result) or ids.get(day_of_week)
+    plan.plan_json = plan_json
+    flag_modified(plan, "plan_json")
+    db.commit()
+    db.refresh(plan)
+    return plan
+
+
+# ------------------------------------------------------------------ #
 # View model (for the in-chat card UI and text summaries)              #
 # ------------------------------------------------------------------ #
 
@@ -687,7 +786,9 @@ def plan_view(db: Session, plan: WeeklyPlan) -> dict:
     if prev:
         for d in prev.plan_json.get("days", []):
             for ex in d.get("exercises", []):
-                prev_by_slot.setdefault(ex["slot"], {"name": ex["name"], **_rx(ex)})
+                prev_by_slot.setdefault(ex["slot"], {
+                    "name": ex["name"], **_rx({"sets": ex.get("_full_sets") or ex.get("sets")}),
+                })
 
     start = date.fromisoformat(plan.plan_json["start_date"])
     days = []
@@ -707,7 +808,7 @@ def plan_view(db: Session, plan: WeeklyPlan) -> dict:
             })
         days.append({
             "day_of_week": d["day_of_week"], "date": f"{day_date:%b} {day_date.day}",
-            "type": d["type"], "exercises": exercises,
+            "type": d["type"], "eased": bool(d.get("eased")), "exercises": exercises,
         })
 
     gen = plan.plan_json.get("_generation") or {}
@@ -737,7 +838,7 @@ def plan_text(view: dict) -> str:
         if d["type"] == "rest":
             lines.append(f"{d['day_of_week'].capitalize()} {d['date']}: rest")
             continue
-        lines.append(f"{d['day_of_week'].capitalize()} {d['date']} ({d['type']}):")
+        lines.append(f"{d['day_of_week'].capitalize()} {d['date']} ({d['type']}{', lighter version' if d['eased'] else ''}):")
         for e in d["exercises"]:
             load = f"{e['load_lbs']} lbs" if e["load_lbs"] else "load TBD"
             lines.append(f"  - [{e['slot']}] {e['name']}: {e['sets']}x{e['reps']} @ {load} — {e['action'] or ''}")

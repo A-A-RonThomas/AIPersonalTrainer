@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Today's workout</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: var(--color-background-primary, light-dark(#ffffff, #1a1a1a));
+    --bg2: var(--color-background-secondary, light-dark(#f5f5f4, #232323));
+    --fg: var(--color-text-primary, light-dark(#1c1c1c, #e8e8e8));
+    --muted: var(--color-text-secondary, light-dark(#6b6b6b, #9a9a9a));
+    --border: var(--color-border-primary, light-dark(#e2e2e0, #333333));
+    --up: light-dark(#2e7d32, #81c784);
+    --down: light-dark(#c62828, #ef9a9a);
+    --accent: light-dark(#1f6fd1, #7eb8f7);
+    --ok: light-dark(#2e7d32, #388e3c);
+    --radius: var(--border-radius-md, 8px);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: transparent; color: var(--fg); font-size: 13px; line-height: 1.4; padding: 2px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
+  .pill { padding: 2px 8px; border-radius: 999px; background: var(--bg2); border: 1px solid var(--border); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
+  .pill.draft { color: light-dark(#8a6d00, #fff176); }
+  .pill.approved { color: var(--up); }
+  .meta .title { font-weight: 700; font-size: 14px; margin-right: 4px; }
+  .notes { background: var(--bg2); border-left: 3px solid var(--accent); border-radius: 4px; padding: 8px 10px; margin-bottom: 10px; white-space: pre-wrap; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 8px; }
+  .day { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; }
+  .day h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; }
+  .day h3 span.type { color: var(--fg); }
+  .rest-row { color: var(--muted); font-size: 12px; }
+  .rests { margin-top: 8px; color: var(--muted); font-size: 12px; }
+  .ss { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 6px 0 2px; }
+  .ex { display: grid; grid-template-columns: 1fr auto 14px; gap: 0 8px; padding: 4px 0; border-top: 1px solid var(--border); }
+  .ss + .ex { border-top: none; }
+  .name { font-weight: 600; }
+  .slot { color: var(--muted); font-size: 11px; }
+  .rx { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .was { color: var(--muted); font-size: 11px; text-align: right; }
+  .tbd { color: var(--down); }
+  .arrow { text-align: center; }
+  .up { color: var(--up); } .down { color: var(--down); } .hold { color: var(--muted); } .cold { color: var(--accent); }
+  .actions { margin-top: 10px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  button { font: inherit; font-weight: 600; border-radius: 6px; border: 1px solid var(--border); padding: 6px 14px; cursor: pointer; background: var(--bg2); color: var(--fg); }
+  button.primary { background: var(--ok); color: #fff; border-color: transparent; }
+  button:disabled { opacity: .55; cursor: default; }
+  .msg { color: var(--muted); }
+  .err { color: var(--down); white-space: pre-wrap; }
+  .empty { color: var(--muted); padding: 12px 0; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-weight: 500; color: var(--muted); font-size: 11px; padding: 2px 6px 4px 0; }
+  td { padding: 4px 6px 4px 0; border-top: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+  td.off { color: var(--muted); }
+  .day { margin-bottom: 8px; }
+  .verdict { margin-bottom: 6px; }
+</style>
+</head>
+<body>
+<div id="root"><p class="empty">Loading today…</p></div>
+<script>
+(() => {
+  const parent = window.parent;
+  let nextId = 1;
+  const pending = new Map();
+  let view = null;
+  let busy = false;
+  let error = "";
+
+  function send(msg) { parent.postMessage({ jsonrpc: "2.0", ...msg }, "*"); }
+  function request(method, params) {
+    const id = nextId++;
+    send({ id, method, params });
+    return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+  }
+
+  function applyContext(ctx) {
+    if (!ctx) return;
+    if (ctx.theme) document.documentElement.style.colorScheme = ctx.theme;
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars) for (const [k, v] of Object.entries(vars)) if (v) document.documentElement.style.setProperty(k, v);
+    const fonts = ctx.styles && ctx.styles.css && ctx.styles.css.fonts;
+    if (fonts && !document.getElementById("host-fonts")) {
+      const s = document.createElement("style"); s.id = "host-fonts"; s.textContent = fonts; document.head.appendChild(s);
+    }
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== parent) return;
+    const m = event.data;
+    if (!m || m.jsonrpc !== "2.0") return;
+    if (m.id !== undefined && pending.has(m.id) && !m.method) {
+      const p = pending.get(m.id); pending.delete(m.id);
+      m.error ? p.reject(m.error) : p.resolve(m.result);
+      return;
+    }
+    switch (m.method) {
+      case "ui/notifications/tool-result":
+        if (m.params && m.params.structuredContent) { view = m.params.structuredContent; error = ""; render(); }
+        else if (m.params && m.params.isError) { error = textOf(m.params); render(); }
+        break;
+      case "ui/notifications/host-context-changed":
+        applyContext(m.params); break;
+      case "ui/resource-teardown":
+      case "ping":
+        send({ id: m.id, result: {} }); break;
+    }
+  });
+
+  function textOf(result) {
+    return (result.content || []).filter(c => c.type === "text").map(c => c.text).join("\n");
+  }
+
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+
+  const VERDICT = {
+    low: "Recovery looks low. Consider the lighter version.",
+    mixed: "One sign is off. Go by how you feel.",
+    normal: "Looks normal for you.",
+    unknown: "Not enough data for last night yet. Sync your watch, then ask again.",
+  };
+
+  function recoveryCard(r) {
+    if (!r) return "";
+    if (r.status === "unavailable") return `<div class="day"><h3><span>Last night</span></h3><p>${esc(r.reason)}</p></div>`;
+    const row = (label, key, unit) => {
+      const m = r.metrics[key], show = (v) => v == null ? "—" : `${esc(v)} ${unit}`;
+      return `<tr><td>${label}</td><td>${show(m.last_night)}</td><td>${show(m.normal)}</td></tr>`;
+    };
+    return `<div class="day"><h3><span>Last night</span></h3><p class="verdict">${VERDICT[r.status]}</p>
+      <table><tr><th></th><th>Last night</th><th>Your normal</th></tr>
+      ${row("Sleep", "sleep_hours", "h")}${row("HRV", "hrv_ms", "ms")}${row("Resting HR", "resting_hr", "bpm")}</table></div>`;
+  }
+
+  function workoutCard(w) {
+    if (!w) return `<div class="day"><p>No approved week covers today.</p></div>`;
+    const head = `<h3><span>${cap(w.day_of_week)} ${esc(w.date_label)}</span><span class="type">${esc(w.type)}${w.eased ? " · lighter" : ""}</span></h3>`;
+    if (!w.exercises.length) return `<div class="day">${head}<p>Rest day.</p></div>`;
+    const rows = w.exercises.map(e => `<tr>
+      <td><div class="name">${esc(e.name)}</div><div class="slot">${e.load_lbs ? esc(e.load_lbs) + " lbs" : "no set load"}</div></td>
+      <td class="${w.eased ? "off" : ""}">${e.planned_sets}×${e.reps}</td>
+      <td class="${w.eased ? "" : "off"}">${e.lighter_sets}×${e.reps}</td></tr>`).join("");
+    return `<div class="day">${head}<table><tr><th>Exercise</th><th>Planned</th><th>Lighter</th></tr>${rows}</table></div>`;
+  }
+
+  function actions(v) {
+    const w = v.workout;
+    if (!w || !w.exercises.length) return "";
+    if (v.unpushed_changes) return `<span class="msg">This week has edits that aren't in Hevy yet. Push those from the week card first.</span>`;
+    if (busy) return `<button disabled>Updating Hevy…</button>`;
+    return w.eased
+      ? `<button id="switch">Go back to the planned workout</button><span class="msg">Hevy has the lighter version. It won't count for or against your progression.</span>`
+      : `<button id="switch" class="primary">Use the lighter version</button><span class="msg">Hevy has the planned workout.</span>`;
+  }
+
+  function render() {
+    const root = document.getElementById("root");
+    if (!view) { root.innerHTML = error ? `<p class="err">${esc(error)}</p>` : `<p class="empty">Loading today…</p>`; return; }
+    root.innerHTML = recoveryCard(view.last_night) + workoutCard(view.workout)
+      + `<div class="actions">${actions(view)}</div>` + (error ? `<p class="err">${esc(error)}</p>` : "");
+    const b = document.getElementById("switch");
+    if (b) b.onclick = switchVersion;
+  }
+
+  async function switchVersion() {
+    const w = view.workout;
+    busy = true; error = ""; render();
+    try {
+      const result = await request("tools/call", { name: "switch_workout", arguments: {
+        plan_id: view.plan_id, day_of_week: w.day_of_week, version: w.eased ? "planned" : "lighter", revision: view.revision,
+      } });
+      if (result && result.isError) error = textOf(result) || "Couldn't update Hevy.";
+      else if (result && result.structuredContent) view = { ...result.structuredContent, last_night: view.last_night };
+    } catch (e) {
+      error = (e && e.message) || "Couldn't update Hevy.";
+    }
+    busy = false; render();
+  }
+
+  new ResizeObserver(() => {
+    const r = document.documentElement.getBoundingClientRect();
+    send({ method: "ui/notifications/size-changed", params: { width: Math.ceil(r.width), height: Math.ceil(r.height) } });
+  }).observe(document.documentElement);
+
+  request("ui/initialize", {
+    appInfo: { name: "personal-trainer-day", version: "1.0.0" },
+    appCapabilities: {},
+    protocolVersion: "2026-01-26",
+  }).then((result) => {
+    applyContext(result && result.hostContext);
+    send({ method: "ui/notifications/initialized" });
+  }).catch(() => send({ method: "ui/notifications/initialized" }));
+})();
+</script>
+</body>
+</html>

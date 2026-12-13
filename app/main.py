@@ -5,7 +5,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from app.config import settings
 from app.mcp_server.server import mcp
-from app.routers import exercises, plan, setup, weight
+from app.routers import exercises, plan, setup, today, weight
 
 
 def _transport_security() -> TransportSecuritySettings | None:
@@ -34,6 +34,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="AI Trainer", lifespan=lifespan)
 
 app.include_router(plan.router)
+app.include_router(today.router)
 app.include_router(setup.router)
 app.include_router(weight.router)
 app.include_router(exercises.router)

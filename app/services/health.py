@@ -6,6 +6,7 @@ engine: good recovery can't push a lift further, and no Garmin data means planni
 """
 
 from datetime import date, timedelta
+from typing import Callable
 
 from app.config import settings
 from app.garmin.adapter import GarminClient, GarminError
@@ -18,6 +19,12 @@ HRV_RATIO_LOW = 0.90
 SLEEP_SHORT_HOURS = 6.0
 SLEEP_DROP_HOURS = 0.75
 RESTING_HR_RISE = 4
+
+# One night swings far more than a weekly average, so the cutoffs for a single night are wider.
+NIGHT_HRV_RATIO_LOW = 0.85
+NIGHT_SLEEP_SHORT_HOURS = 5.0
+NIGHT_SLEEP_DROP_HOURS = 1.0
+NIGHT_RESTING_HR_RISE = 5
 
 
 def _avg(rows: list[dict], key: str, digits: int = 0) -> float | int | None:
@@ -79,14 +86,46 @@ def summarize_recovery(rows: list[dict]) -> dict:
     return {"status": status, "warning_signs": signs, "metrics": metrics}
 
 
+def summarize_last_night(rows: list[dict]) -> dict:
+    """The last row (today, which holds last night's sleep) against the 28 days before it."""
+    tonight, baseline = rows[-1], rows[:-1][-BASELINE_DAYS:]
+    metrics, signs, judged = {}, [], 0
+    for key, digits in (("hrv_ms", 0), ("sleep_hours", 1), ("resting_hr", 0)):
+        now, normal = tonight[key], _avg(baseline, key, digits)
+        metrics[key] = {"last_night": now, "normal": normal}
+        if now is None or sum(r[key] is not None for r in baseline) < MIN_BASELINE:
+            continue
+        judged += 1
+        if key == "hrv_ms" and now <= normal * NIGHT_HRV_RATIO_LOW:
+            signs.append(f"HRV {now} ms vs a normal {normal}")
+        elif key == "sleep_hours" and (now < NIGHT_SLEEP_SHORT_HOURS or now <= normal - NIGHT_SLEEP_DROP_HOURS):
+            signs.append(f"{now} h of sleep vs a normal {normal}")
+        elif key == "resting_hr" and now >= normal + NIGHT_RESTING_HR_RISE:
+            signs.append(f"resting HR {now} vs a normal {normal}")
+
+    # Resting HR alone shows up before the watch has synced the night, so sleep or HRV is required.
+    synced = tonight["hrv_ms"] is not None or tonight["sleep_hours"] is not None
+    status = "unknown" if judged < 2 or not synced else {0: "normal", 1: "mixed"}.get(len(signs), "low")
+    return {"status": status, "warning_signs": signs, "metrics": metrics}
+
+
+def recovery_last_night(profile: str | None) -> dict:
+    """How last night compares with normal, for deciding on today's workout. Never raises."""
+    return _recovery(profile, BASELINE_DAYS + 1, summarize_last_night)
+
+
 def recovery_for_plan(profile: str | None) -> dict:
     """Recovery context for prepare_week. Never raises — planning must work without Garmin."""
+    return _recovery(profile, RECENT_DAYS + BASELINE_DAYS, summarize_recovery)
+
+
+def _recovery(profile: str | None, days: int, summarize: Callable[[list[dict]], dict]) -> dict:
     if not settings.garmin_api_key:
         return {"status": "unavailable", "reason": "Garmin isn't set up."}
     if profile and profile.lower() != settings.garmin_profile.strip().lower():
         return {"status": "unavailable", "reason": f"The connected Garmin account isn't {profile}'s."}
     today = date.today()
     try:
-        return summarize_recovery(_client().daily(today - timedelta(days=RECENT_DAYS + BASELINE_DAYS - 1), today))
+        return summarize(_client().daily(today - timedelta(days=days - 1), today))
     except GarminError as e:
         return {"status": "unavailable", "reason": str(e)}

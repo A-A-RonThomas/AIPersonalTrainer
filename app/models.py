@@ -99,3 +99,4 @@ class ExerciseHistory(Base):
     sets_data: Mapped[list] = mapped_column(JSONB)  # [{reps, load_kg, completed}]
     notes: Mapped[str | None] = mapped_column(Text)
     hevy_workout_id: Mapped[str | None] = mapped_column(String(100))
+    eased: Mapped[bool] = mapped_column(default=False, server_default="false")  # done as the lighter version; not evaluated
