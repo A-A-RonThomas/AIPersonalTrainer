@@ -131,29 +131,38 @@ Garmin keys last a year at most. When yours expires, create a new one and update
 
 ## Running on the home server
 
-The app runs as a systemd service behind Tailscale. A typical unit file:
+The app runs as a systemd service on port 8001. The unit file is [deploy/personal-trainer.service](deploy/personal-trainer.service); change its user and paths if yours differ.
 
-```ini
-[Unit]
-Description=AI Personal Trainer
-After=network.target postgresql.service
+First install:
 
-[Service]
-WorkingDirectory=/path/to/personal-trainer
-EnvironmentFile=/path/to/.env
-ExecStart=/path/to/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
-Restart=on-failure
+```bash
+git clone https://github.com/A-A-RonThomas/AIPersonalTrainer.git ~/AIPersonalTrainer
+cd ~/AIPersonalTrainer
+python3 -m venv venv
+venv/bin/pip install -r requirements.txt
+cp .env.example .env && chmod 600 .env   # then fill it in
+venv/bin/alembic upgrade head
+sudo cp deploy/personal-trainer.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now personal-trainer
+```
 
-[Install]
-WantedBy=multi-user.target
+Update:
+
+```bash
+cd ~/AIPersonalTrainer
+git pull
+venv/bin/pip install -r requirements.txt
+venv/bin/alembic upgrade head
+sudo systemctl restart personal-trainer
 ```
 
 `/mcp` rejects requests whose Host header isn't localhost (DNS-rebinding protection). To reach it over Tailscale, list the hostnames in `.env`:
 
 ```
-MCP_ALLOWED_HOSTS=homeserver:8000,homeserver.your-tailnet.ts.net:8000
+MCP_ALLOWED_HOSTS=homeserver:8001,homeserver.your-tailnet.ts.net:8001
 ```
 
-and point the Claude Desktop config at `http://homeserver:8000/mcp`, adding `--allow-http` to the `mcp-remote` args for a non-localhost `http://` URL.
+and point the Claude Desktop config at `http://homeserver:8001/mcp`, adding `--allow-http` to the `mcp-remote` args for a non-localhost `http://` URL.
 
-The endpoint has no authentication, so keep it on Tailscale. Using it from claude.ai or the Claude mobile app (as a custom connector) needs a public HTTPS URL with auth, which isn't set up yet.
+Neither the web app nor the endpoint has authentication, so keep them on your home network and Tailscale. Using it from claude.ai or the Claude mobile app (as a custom connector) needs a public HTTPS URL with auth, which isn't set up yet.
