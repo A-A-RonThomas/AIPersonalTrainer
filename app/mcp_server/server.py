@@ -9,6 +9,7 @@ button can call it, which keeps "nothing writes to Hevy until explicit approval"
 """
 
 import json
+from datetime import date
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -21,9 +22,10 @@ from mcp_types import CallToolResult, TextContent, ToolAnnotations
 
 from app.config import settings
 from app.database import SessionLocal
+from app.garmin.adapter import GarminError
 from app.hevy.adapter import HevyClient
 from app.mcp_server.instructions import GOAL_BLURBS, INSTRUCTIONS
-from app.services import planning
+from app.services import health, planning
 from app.services.planning import PlanningError
 
 WEEK_UI = "ui://trainer/week.html"
@@ -52,7 +54,7 @@ def _tool_errors(fn: Callable) -> Callable:
     def wrapper(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
-        except PlanningError as e:
+        except (PlanningError, GarminError) as e:
             raise ToolError(str(e)) from e
     return wrapper
 
@@ -95,6 +97,7 @@ def prepare_week(notes: str = "", profile: str = "") -> str:
             "calibration_weeks": state.is_cold_start,
             "profile": plan.plan_json["_generation"]["profile"],
             "notes": notes or None,
+            "recovery": health.recovery_for_plan(plan.plan_json["_generation"]["profile"]),
             **planning.selection_menu(db, plan),
             "next": "Call choose_exercises with picks = {day_of_week: {slot: template_id}} for every lifting day.",
         })
@@ -205,6 +208,22 @@ def move_workout(plan_id: int, from_day: str, to_day: str) -> str:
         return f"Moved. Week is now: {layout}."
 
 
+def get_daily_health(start_date: str = "", end_date: str = "") -> str:
+    """The user's own Garmin data per day: steps, calories burned (total/active/resting), sleep,
+    HRV, resting heart rate, stress, and body battery. Not just for training: use it for any
+    request that needs the user's steps, activity level, or energy burn, such as meal planning.
+
+    Dates are YYYY-MM-DD; defaults to the last 7 days including today, 90 days at most. A day
+    marked partial is today so far, so don't treat it as a full day; averages already leave it out.
+    null means not recorded (watch not worn), not zero. Calories burned are the watch's estimates."""
+    def _parse(value: str, name: str) -> date | None:
+        try:
+            return date.fromisoformat(value) if value else None
+        except ValueError:
+            raise GarminError(f"{name} must be YYYY-MM-DD, got {value!r}.") from None
+    return _json(health.daily_health(_parse(start_date, "start_date"), _parse(end_date, "end_date")))
+
+
 # ------------------------------------------------------------------ #
 # App-only: the user's Approve click                                   #
 # ------------------------------------------------------------------ #
@@ -272,5 +291,6 @@ _register(choose_exercises)
 _register(get_coaching_menu, annotations=READ_ONLY)
 _register(list_plans, annotations=READ_ONLY)
 _register(list_slot_options, annotations=READ_ONLY)
+_register(get_daily_health, annotations=READ_ONLY)
 _register(swap_exercise)
 _register(move_workout)

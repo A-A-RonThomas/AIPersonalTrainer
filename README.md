@@ -16,9 +16,10 @@ The web app handles settings and history: program setup (goal, schedule, days pe
 
 ## Prerequisites
 
-- Python 3.11+
+- Python 3.12+
 - PostgreSQL
 - [Hevy Pro](https://hevy.com) account (API key from hevy.com/settings?developer)
+- Optional: a Garmin watch and a [Garmin Personal API key](https://connect.garmin.com/app/settings/personalApiToken)
 - Claude Desktop with a Claude Pro, Max, or Team plan
 - Node.js (Claude Desktop launches the `mcp-remote` bridge through `npx`)
 
@@ -50,6 +51,8 @@ Edit `.env`:
 ```
 DATABASE_URL=postgresql://user:password@localhost/personal_trainer
 HEVY_API_KEY=your_hevy_api_key_here
+GARMIN_API_KEY=
+GARMIN_PROFILE=
 MCP_ALLOWED_HOSTS=
 ```
 
@@ -108,6 +111,15 @@ Fully quit Claude Desktop (from the system tray / menu bar, not just the window)
 - Changes after approval show a **Push changes to Hevy** button on the card. Nothing reaches Hevy until you click it.
 - Each approved week adds its routines to Hevy. Hevy's API can't delete routines, so remove old weeks' routines by hand in the Hevy app.
 - Claude will ask permission the first time it uses each tool. Allowing the planning tools always is safe: they only edit drafts in this app's database.
+
+### Garmin data (optional)
+
+Set `GARMIN_API_KEY`, and set `GARMIN_PROFILE` to the exercise profile of whoever wears the watch.
+
+- **Planning:** Claude sees how your last 7 days of HRV, sleep, and resting heart rate compare with your own previous 28. Poor recovery can turn a progression into a hold. It never makes a week harder.
+- **Any other chat:** ask for your steps, calories burned, or sleep ("use my steps from the last week to plan meals") and Claude calls `get_daily_health`. It covers up to 90 days at a time.
+
+Garmin keys last a year at most. When yours expires, create a new one and update `.env`; until then planning carries on without recovery data.
 
 ### How progression is decided
 

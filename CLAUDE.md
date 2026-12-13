@@ -33,7 +33,7 @@ Keep the numbers deterministic. Use Claude for the fuzzy, qualitative parts. Do 
 **Claude runs in my Claude Pro subscription, not the Anthropic API.** The app is an MCP server (`app/mcp_server/`, streamable HTTP at `/mcp`, mounted in the FastAPI app) that Claude Desktop connects to; there are no API keys or API credits involved. Claude drives each step through tools, and every tool funnels its input through `app/services/planning.py`, which validates it against a menu the engine built and rejects anything off-menu:
 - `prepare_week` (sync Hevy, create the draft, return per-slot menus of enabled exercises) → `choose_exercises` (template_ids, checked against the enabled pool for that slot) → `finalize_week` (review choices, cold-start loads, trainer notes).
 - Claude's inputs are stored verbatim in `plan_json` under underscore keys (`_review`, `_cold_start_loads`; the picks are the exercises themselves) and every set is re-derived from them by `planning.rebuild()` — nothing Claude sends is ever written into a set directly.
-- Edits: `swap_exercise`, `move_workout` (deterministic day swap), then `show_week` once. Plus read-only `get_coaching_menu`, `list_slot_options`, `list_plans`.
+- Edits: `swap_exercise`, `move_workout` (deterministic day swap), then `show_week` once. Plus read-only `get_coaching_menu`, `list_slot_options`, `list_plans`, `get_daily_health`.
 - Coaching guidance (formerly the API system prompt) lives in the server instructions, `app/mcp_server/instructions.py`. MCP prompts (Plan next week / Show this week / Change this week) are the entry points in Claude Desktop's + menu.
 
 **Deterministic (plain code):**
@@ -107,6 +107,15 @@ No running days exist anywhere in the skeleton — see [Running is entirely out 
 - Relevant endpoints: `GET /v1/workouts` (completed sessions), `GET /v1/exercise_history/{id}`, `GET /v1/exercise_templates` (each carries primary/secondary muscle tags — needed to map slots → real exercises), `GET /v1/routines`, `POST /v1/routines` (create), `PUT /v1/routines/{id}` (update). IDs are UUIDs.
 - Exercise selection must resolve to real exercise_template IDs — never freeform exercise names that won't map.
 - The API has no routine delete (`DELETE /v1/routines/{id}` returns 404), so the app never tries to delete. Each approved week creates new routines and old ones are removed by hand in Hevy. After a `move_workout` on an approved week, a routine whose day became rest is reused for the newly scheduled day instead of creating another.
+
+## Garmin integration
+
+- Official Garmin Personal API (read-only) through Garmin's own client, `garmin-connect-personal-api-python`, wrapped in `app/garmin/adapter.py`. The key is self-generated in Garmin Connect, lasts a year at most, and can't be renewed from code.
+- **Recovery is context, never an input to progression math.** `prepare_week` returns a server-computed summary (last 7 days of HRV, sleep and resting HR vs my own previous 28) as evidence for Claude's downgrade-only review. A "low" status can justify pulling a progression back to hold; it never justifies a deload by itself, and good recovery never pushes a lift further.
+- Optional and must degrade gracefully: a missing or expired key, or Garmin being down, only marks recovery "unavailable". Planning never fails because of it.
+- The Garmin account is mine, so only the profile named in `GARMIN_PROFILE` gets recovery data.
+- `get_daily_health` exposes steps, calories burned, sleep, etc. to any Claude Desktop chat. My separate meal-planning routine uses it; this project only supplies the data.
+- Garmin activities (including runs) are not read.
 
 ## Front end & review gate
 

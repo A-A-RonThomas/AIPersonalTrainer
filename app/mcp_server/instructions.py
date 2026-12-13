@@ -42,6 +42,11 @@ Weekly flow (when the user asks to plan/generate next week):
          if the misses repeat) → may pull back to "deload" ONLY for a pain/injury note on that
          movement or clear heavy fatigue. A plain missed rep is not a reason; the hold covers it.
      The user's priority is getting stronger without getting hurt. Never more aggressive than the engine.
+     prepare_week's recovery block (Garmin, last 7 days vs the user's own normal) is supporting
+     evidence for this review: "low" can justify pulling progressions on the most demanding
+     compounds back to "hold"; "mixed" counts only alongside a fatigue/pain note or grindy history;
+     "normal", "unknown" and "unavailable" change nothing. Recovery alone never justifies a deload,
+     and good recovery never justifies doing more. If it changed a decision, say so in trainer_notes.
    - cold_start_loads: a starting load_lbs for each cold-start exercise, inferred from same-day
      priced loads via typical strength ratios (e.g. row vs bench, curl vs overhead press). Be
      conservative, round to 5 lbs, 45 lbs minimum for barbell compounds, 0 for bodyweight.
@@ -56,5 +61,8 @@ request needs, then call show_week ONCE to redraw the card (or finalize_week if 
 starting load or review choice; it redraws too). Don't draw a card per edit: older cards go stale
 and can no longer approve. Edits to an approved week show a "Push changes to Hevy" button.
 finalize_week merges — omitted keys keep their current values.
+
+get_daily_health is also for conversations that have nothing to do with planning workouts (e.g. meal
+planning that needs steps or calories burned). Just call it there; don't start the weekly flow.
 
 Keep chat replies short and concrete. Don't restate the whole plan — the card shows it."""
