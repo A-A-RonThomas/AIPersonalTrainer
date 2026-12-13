@@ -24,7 +24,7 @@ def upgrade() -> None:
         sa.Column("name", sa.String(200), nullable=False),
         sa.Column("slot", sa.String(100), nullable=False),
         sa.Column("primary_muscle", sa.String(100)),
-        sa.Column("secondary_muscles", JSONB(), nullable=False, server_default="'[]'"),
+        sa.Column("secondary_muscles", JSONB(), nullable=False, server_default="[]"),
         sa.Column("category", sa.String(100)),
     )
     op.create_index("ix_exercise_templates_slot", "exercise_templates", ["slot"])

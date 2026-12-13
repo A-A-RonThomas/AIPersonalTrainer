@@ -33,7 +33,7 @@ def upgrade() -> None:
         sa.Column("week_number", sa.Integer(), nullable=False),
         sa.Column("start_date", sa.Date(), nullable=False),
         sa.Column("goal", sa.String(20), nullable=False),
-        sa.Column("status", sa.String(20), nullable=False, server_default="'draft'"),
+        sa.Column("status", sa.String(20), nullable=False, server_default="draft"),
         sa.Column("plan_json", JSONB(), nullable=False),
         sa.Column("trainer_notes", sa.Text()),
         sa.Column("created_at", sa.DateTime(), server_default=sa.text("now()")),
