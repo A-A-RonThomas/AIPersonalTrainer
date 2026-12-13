@@ -1,8 +1,12 @@
 """
+Weeks start on Sunday.
+
 Maps (schedule_type, training_days_per_week) to a weekly split layout.
-Returns a list of day-type strings in Mon–Sun order.
+Returns a list of day-type strings in Sun–Sat order.
 "rest" days are included so the list is always length 7.
 """
+
+from datetime import date, timedelta
 
 _SPLITS: dict[str, dict[int, list[str]]] = {
     "upper_lower": {
@@ -28,10 +32,21 @@ def week_split(schedule_type: str, training_days: int) -> list[str]:
     return by_days[training_days]
 
 
-DAYS_OF_WEEK = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+DAYS_OF_WEEK = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+
+
+def week_start(d: date) -> date:
+    """The Sunday on or before d."""
+    return d - timedelta(days=d.isoweekday() % 7)
+
+
+def date_of(start: date, day_of_week: str) -> date:
+    """Calendar date of a weekday within the 7 days from start. Plans from before weeks
+    started on Sunday have a Monday start, so this doesn't assume one."""
+    return start + timedelta(days=(DAYS_OF_WEEK.index(day_of_week.lower()) - start.isoweekday()) % 7)
 
 
 def labeled_split(schedule_type: str, training_days: int) -> list[dict]:
-    """Returns [{"day_of_week": "monday", "type": "upper"}, ...]"""
+    """Returns [{"day_of_week": "sunday", "type": "upper"}, ...]"""
     types = week_split(schedule_type, training_days)
     return [{"day_of_week": day, "type": t} for day, t in zip(DAYS_OF_WEEK, types)]

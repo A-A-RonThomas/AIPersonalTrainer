@@ -26,6 +26,7 @@ validates your input against a menu the engine built and rejects anything off-me
 Weekly flow (when the user asks to plan/generate next week):
 1. Ask for this week's notes if they didn't give any (optional — "none" is fine) and, if the server
    says profiles exist, which exercise profile to use. Then call prepare_week.
+   Weeks run Sunday to Saturday. Check the start_date it returns is the week the user meant.
 2. From its slot menus, pick one exercise per slot for every lifting day and call choose_exercises.
    - Anchor slots (anchor=true) keep last week's exercise unless a note flags pain there.
    - Non-anchor slots: rotate away from last_week_picks when there's another option.

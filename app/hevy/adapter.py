@@ -3,11 +3,17 @@ Thin adapter over the Hevy API v1. All Hevy I/O goes through here.
 If Hevy changes or gets replaced, swap this file only.
 """
 
-from datetime import date, timedelta
+from datetime import date
 
 import httpx
 
+from app.engine.split import date_of
+
 HEVY_BASE = "https://api.hevyapp.com/v1"
+
+
+class HevyNotFound(ValueError):
+    """The resource doesn't exist in Hevy (e.g. a routine the user deleted by hand)."""
 
 
 class HevyClient:
@@ -28,6 +34,8 @@ class HevyClient:
 
     def _put(self, path: str, body: dict) -> dict:
         r = httpx.put(f"{HEVY_BASE}{path}", headers=self._headers, json=body, timeout=30)
+        if r.status_code == 404:
+            raise HevyNotFound(f"Hevy 404 on PUT {path}: {r.text}")
         if not r.is_success:
             raise ValueError(f"Hevy {r.status_code} on PUT {path}: {r.text}")
         return r.json()
@@ -112,14 +120,9 @@ class HevyClient:
     # Plan → Hevy routine conversion                                       #
     # ------------------------------------------------------------------ #
 
-    _DOW_OFFSET = {"monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
-                   "friday": 4, "saturday": 5, "sunday": 6}
-
     def _day_to_routine(self, day: dict, plan: dict) -> dict:
         """Convert a single training day to a Hevy routine payload."""
-        start = date.fromisoformat(plan["start_date"])
-        offset = self._DOW_OFFSET.get(day["day_of_week"].lower(), 0)
-        day_date = start + timedelta(days=offset)
+        day_date = date_of(date.fromisoformat(plan["start_date"]), day["day_of_week"])
         date_str = f"{day_date.strftime('%b')} {day_date.day}"  # e.g. "Jun 16"
 
         day_type = day["type"].capitalize()
@@ -166,7 +169,10 @@ class HevyClient:
             day_key = day["day_of_week"]
             existing_id = routine_ids.get(day_key)
             if existing_id:
-                result = self.update_routine(existing_id, routine)
+                try:
+                    result = self.update_routine(existing_id, routine)
+                except HevyNotFound:
+                    result = self.create_routine(routine)
             else:
                 result = self.create_routine(routine)
             results.append({"day": day_key, "result": result})

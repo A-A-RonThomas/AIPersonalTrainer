@@ -11,10 +11,12 @@ like any other exercise. In steady state (no goal switch) this never fires, sinc
 every progression decision already keeps reps >= the active scheme's rep_min.
 
 Each logged set is scored against the rep target the approved plan prescribed
-for that week (prescriptions: {(week_number, template_id): reps}). Hevy records
+for that week (prescriptions: {(week_number, template_id): (reps, load_lbs)}),
+as long as it was done at the prescribed load. Hevy records
 only what was done — no target — so without the plan every set "hit" its own rep
 count and a 6/6/10 session against a 3x6 target read as a clean 10-rep week.
-History with no matching plan (pre-app, or outside any approved week) falls back
+History with no matching plan (pre-app, or outside any approved week), or done at
+a different load than planned (6 reps at 225 says nothing about a 205x8 target), falls back
 to the lowest rep count among the top-load sets, so progression builds from the
 weakest full-load set rather than the best one — see _target_reps.
 
@@ -53,7 +55,7 @@ def _max_load(h: ExerciseHistory) -> float:
     return max((s.get("load_lbs") or 0) for s in h.sets_data)
 
 
-Prescriptions = dict[tuple[int, str], int]
+Prescriptions = dict[tuple[int, str], tuple[int, float]]
 
 
 def _by_recency(history: list[ExerciseHistory]) -> list[ExerciseHistory]:
@@ -84,9 +86,16 @@ def _missed_previous_session(history: list[ExerciseHistory], prescriptions: Pres
     return False
 
 
+def planned_reps(h: ExerciseHistory, prescriptions: Prescriptions) -> int | None:
+    """The approved plan's rep target for this session, or None if it was done off-plan
+    (no matching plan, or a different load than prescribed)."""
+    reps, load = prescriptions.get((h.week_number, h.exercise_template_id), (None, 0))
+    return reps if reps and round5(load) == round5(_max_load(h)) else None
+
+
 def _target_reps(h: ExerciseHistory, prescriptions: Prescriptions) -> int:
     """The rep target this session was performed against."""
-    planned = prescriptions.get((h.week_number, h.exercise_template_id)) if h.week_number else None
+    planned = planned_reps(h, prescriptions)
     if planned:
         return planned
     top = _max_load(h)

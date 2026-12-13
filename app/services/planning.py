@@ -15,6 +15,7 @@ set directly. Each input is checked against a menu the engine built:
   - cold-start loads are only accepted for exercises the engine left unpriced
 """
 
+import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
@@ -22,15 +23,17 @@ from sqlalchemy import desc
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.engine.evaluation import build_eval_map
+from app.engine.evaluation import Prescriptions, build_eval_map, planned_reps
 from app.engine.progression import ProgressionDecision, get_scheme, round5
 from app.engine.skeleton import ANCHOR_SLOTS, DAY_TYPE_SLOTS, SUPERSET_PAIRS
-from app.engine.split import DAYS_OF_WEEK, labeled_split
+from app.engine.split import DAYS_OF_WEEK, date_of, labeled_split, week_start
 from app.hevy.adapter import HevyClient
 from app.models import ExerciseHistory, ExerciseProfile, ExerciseTemplate, ProgramState, WeeklyPlan
 
 PROGRESSION_ACTIONS = {"progress_reps", "add_set", "progress_load"}
 HISTORY_WEEKS = 4
+ROUTINE_TITLE_WEEK = re.compile(r"^W(\d+) ")  # "W18 Lower — Dec 8", as titled by the Hevy adapter
+TITLE_MATCH_DAYS = 14  # how far from its plan's start a workout's title week is still believed
 COLD_START_LOAD_MAX = 1000  # sanity cap on a Claude-inferred starting load
 
 
@@ -64,10 +67,22 @@ def previous_approved(db: Session, plan: WeeklyPlan) -> WeeklyPlan | None:
     ).first()
 
 
-def next_monday() -> date:
+def resolve_start(db: Session, start_date: date | None = None) -> date:
+    """The Sunday a new plan starts on. Default: the first Sunday from today on that has no
+    approved plan yet. An explicit date can re-plan a week, or plan the one already underway."""
     today = date.today()
-    days_ahead = (7 - today.weekday()) % 7 or 7
-    return today + timedelta(days=days_ahead)
+    if start_date is None:
+        taken = {p.start_date for p in db.query(WeeklyPlan).filter(WeeklyPlan.status == "approved")}
+        start = week_start(today + timedelta(days=6))
+        while start in taken:
+            start += timedelta(days=7)
+        return start
+    earliest, latest = week_start(today), week_start(today) + timedelta(weeks=4)
+    if start_date != week_start(start_date):
+        raise PlanningError(f"Weeks start on Sunday. {start_date} is a {start_date:%A}; its week starts {week_start(start_date)}.")
+    if not earliest <= start_date <= latest:
+        raise PlanningError(f"start_date must be a Sunday from {earliest} to {latest}.")
+    return start_date
 
 
 def enabled_pool(db: Session) -> dict[str, list[dict]]:
@@ -86,15 +101,16 @@ def history_for(db: Session, week_number: int) -> list[ExerciseHistory]:
     return db.query(ExerciseHistory).filter(ExerciseHistory.week_number >= week_number - HISTORY_WEEKS).all()
 
 
-def prescriptions_for(db: Session) -> dict[tuple[int, str], int]:
-    """{(week_number, template_id): prescribed reps} from approved plans — the rep target each
+def prescriptions_for(db: Session) -> Prescriptions:
+    """{(week_number, template_id): (prescribed reps, load)} from approved plans — the rep target each
     logged session is scored against (Hevy records only what was actually done)."""
-    rx: dict[tuple[int, str], int] = {}
+    rx: Prescriptions = {}
     for p in db.query(WeeklyPlan).filter(WeeklyPlan.status == "approved"):
         for d in p.plan_json.get("days", []):
             for ex in d.get("exercises", []):
                 if ex.get("sets") and ex["sets"][0].get("reps"):
-                    rx.setdefault((p.week_number, ex["exercise_template_id"]), ex["sets"][0]["reps"])
+                    first = ex["sets"][0]
+                    rx.setdefault((p.week_number, ex["exercise_template_id"]), (first["reps"], first.get("load_lbs") or 0))
     return rx
 
 
@@ -110,13 +126,21 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int = 5) -> 
     """Pull recent completed workouts from Hevy and upsert into ExerciseHistory."""
     cutoff = date.today() - timedelta(weeks=weeks_back)
 
-    plans = db.query(WeeklyPlan).filter(WeeklyPlan.status == "approved").order_by(WeeklyPlan.start_date).all()
-    week_ranges = [(p.start_date, p.start_date + timedelta(days=7), p.week_number) for p in plans]
+    plans = db.query(WeeklyPlan).filter(WeeklyPlan.status == "approved").order_by(
+        WeeklyPlan.start_date, WeeklyPlan.week_number,
+    ).all()
+    starts = {p.week_number: p.start_date for p in plans}
 
-    def _week_num(d: date) -> int:
-        for start, end, wn in week_ranges:
-            if start <= d < end:
-                return wn
+    def _week_num(d: date, title: str) -> int:
+        """Workouts are scored against the plan they were done from. The title says which, and
+        holds when a session is done outside its planned week; otherwise go by date."""
+        m = ROUTINE_TITLE_WEEK.match(title)
+        if m and int(m[1]) in starts and abs((d - starts[int(m[1])]).days) <= TITLE_MATCH_DAYS:
+            return int(m[1])
+        # Re-planned weeks overlap: the latest plan covering the date is the one that replaced the rest.
+        for p in reversed(plans):
+            if p.start_date <= d < p.start_date + timedelta(days=7):
+                return p.week_number
         return 0
 
     template_slot_map = {t.template_id: t.slot for t in db.query(ExerciseTemplate).all()}
@@ -129,14 +153,15 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int = 5) -> 
         if not batch:
             break
         for workout in batch:
-            date_str = (workout.get("start_time") or "")[:10]
-            if not date_str:
+            start_time = workout.get("start_time")
+            if not start_time:
                 continue
-            workout_date = date.fromisoformat(date_str)
+            # Hevy reports UTC; an evening session belongs to the local day.
+            workout_date = datetime.fromisoformat(start_time).astimezone().date()
             if workout_date < cutoff:
                 done = True
                 break
-            wn = _week_num(workout_date)
+            wn = _week_num(workout_date, workout.get("title") or "")
             for ex in workout.get("exercises", []):
                 tid = ex.get("exercise_template_id", "")
                 slot = template_slot_map.get(tid)
@@ -157,6 +182,7 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int = 5) -> 
                 ).first()
                 if existing:
                     existing.week_number = wn
+                    existing.workout_date = workout_date
                     existing.sets_data = sets_data
                     flag_modified(existing, "sets_data")
                 else:
@@ -202,10 +228,13 @@ def resolve_profile(db: Session, profile_name: str) -> ExerciseProfile | None:
     return match
 
 
-def prepare_week(db: Session, hevy: HevyClient, notes: str, profile_name: str) -> WeeklyPlan:
+def prepare_week(
+    db: Session, hevy: HevyClient, notes: str, profile_name: str, start_date: date | None = None,
+) -> WeeklyPlan:
     from app.routers.exercises import apply_profile
 
     state = get_state(db)
+    start = resolve_start(db, start_date)
     profile = resolve_profile(db, profile_name)
     if profile:
         apply_profile(db, profile)
@@ -222,14 +251,14 @@ def prepare_week(db: Session, hevy: HevyClient, notes: str, profile_name: str) -
     split = labeled_split(state.schedule_type, state.training_days_per_week)
     plan_json = {
         "week_number": state.current_week,
-        "start_date": next_monday().isoformat(),
+        "start_date": start.isoformat(),
         "goal": state.goal,
         "days": [{"day_of_week": d["day_of_week"], "type": d["type"], "exercises": []} for d in split],
         "_generation": {"stage": "select", "notes": notes or "", "profile": profile.name if profile else None},
     }
     plan = WeeklyPlan(
         week_number=state.current_week,
-        start_date=date.fromisoformat(plan_json["start_date"]),
+        start_date=start,
         goal=state.goal,
         status="draft",
         plan_json=plan_json,
@@ -429,7 +458,7 @@ def coaching_menu(db: Session, plan: WeeklyPlan) -> dict:
     def _with_targets(rows: list) -> list[dict]:
         out = _sessions(rows)
         for item, r in zip(out, sorted(rows, key=lambda r: (r.week_number, r.workout_date))):
-            item["target_reps"] = ctx.prescriptions.get((r.week_number, r.exercise_template_id))
+            item["target_reps"] = planned_reps(r, ctx.prescriptions)
         return out
 
     reviewed = plan.plan_json.get("_review") or {}
@@ -660,8 +689,10 @@ def plan_view(db: Session, plan: WeeklyPlan) -> dict:
             for ex in d.get("exercises", []):
                 prev_by_slot.setdefault(ex["slot"], {"name": ex["name"], **_rx(ex)})
 
+    start = date.fromisoformat(plan.plan_json["start_date"])
     days = []
-    for d in plan.plan_json["days"]:
+    for d in sorted(plan.plan_json["days"], key=lambda d: date_of(start, d["day_of_week"])):
+        day_date = date_of(start, d["day_of_week"])
         exercises = []
         for ex in d.get("exercises", []):
             p = ex.get("_progression") or {}
@@ -674,7 +705,10 @@ def plan_view(db: Session, plan: WeeklyPlan) -> dict:
                 "reason": "no history — starting load inferred" if ex.get("_cold_start") else p.get("reason"),
                 "last_week": prev_by_slot.get(ex["slot"]),
             })
-        days.append({"day_of_week": d["day_of_week"], "type": d["type"], "exercises": exercises})
+        days.append({
+            "day_of_week": d["day_of_week"], "date": f"{day_date:%b} {day_date.day}",
+            "type": d["type"], "exercises": exercises,
+        })
 
     gen = plan.plan_json.get("_generation") or {}
     return {
@@ -701,9 +735,9 @@ def plan_text(view: dict) -> str:
     ]
     for d in view["days"]:
         if d["type"] == "rest":
-            lines.append(f"{d['day_of_week'].capitalize()}: rest")
+            lines.append(f"{d['day_of_week'].capitalize()} {d['date']}: rest")
             continue
-        lines.append(f"{d['day_of_week'].capitalize()} ({d['type']}):")
+        lines.append(f"{d['day_of_week'].capitalize()} {d['date']} ({d['type']}):")
         for e in d["exercises"]:
             load = f"{e['load_lbs']} lbs" if e["load_lbs"] else "load TBD"
             lines.append(f"  - [{e['slot']}] {e['name']}: {e['sets']}x{e['reps']} @ {load} — {e['action'] or ''}")

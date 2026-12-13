@@ -78,15 +78,21 @@ EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint
 # Weekly generation                                                    #
 # ------------------------------------------------------------------ #
 
-def prepare_week(notes: str = "", profile: str = "") -> str:
-    """Start planning next week: syncs completed workouts from Hevy, runs the deterministic
+def prepare_week(notes: str = "", profile: str = "", start_date: str = "") -> str:
+    """Start planning a week (Sunday to Saturday): syncs completed workouts from Hevy, runs the deterministic
     evaluation, and creates a fresh draft (replacing any existing draft for that week).
     Returns plan_id, the goal, and per-day slot menus of enabled exercises to pick from.
 
     notes: the user's freeform notes for the week (pain, boredom, fatigue, schedule) — optional.
-    profile: exercise profile name; required when profiles exist (the error lists them)."""
+    profile: exercise profile name; required when profiles exist (the error lists them).
+    start_date: the Sunday the week starts, YYYY-MM-DD. Leave empty for the next Sunday (today counts)
+      without an approved plan. Set it only to re-plan an approved week or plan the one underway."""
+    try:
+        start = date.fromisoformat(start_date) if start_date else None
+    except ValueError:
+        raise PlanningError(f"start_date must be YYYY-MM-DD, got {start_date!r}.") from None
     with _db() as db:
-        plan = planning.prepare_week(db, HevyClient(settings.hevy_api_key), notes, profile)
+        plan = planning.prepare_week(db, HevyClient(settings.hevy_api_key), notes, profile, start)
         state = planning.get_state(db)
         return _json({
             "plan_id": plan.id,
@@ -105,7 +111,7 @@ def prepare_week(notes: str = "", profile: str = "") -> str:
 
 def choose_exercises(plan_id: int, picks: dict[str, dict[str, str]]) -> str:
     """Set the exercise for every slot of every lifting day on a draft:
-    picks = {"monday": {"chest_compound": "<template_id>", ...}, ...}. Each template_id must be an
+    picks = {"sunday": {"chest_compound": "<template_id>", ...}, ...}. Each template_id must be an
     enabled option for that slot (from prepare_week / list_slot_options). Rejects the whole call
     with a list of problems if anything is off-menu. Returns the coaching menu for finalize_week."""
     with _db() as db:

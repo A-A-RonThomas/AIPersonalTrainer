@@ -19,7 +19,7 @@
 {% for day in view.days %}
 <div class="card">
   <div class="card-header">
-    {{ day.day_of_week | capitalize }}
+    {{ day.day_of_week | capitalize }} {{ day.date }}
     <span class="badge badge-{{ day.type }}" style="margin-left:0.5rem;">{{ day.type }}</span>
   </div>
 
