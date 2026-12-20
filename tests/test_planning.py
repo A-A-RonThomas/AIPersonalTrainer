@@ -5,7 +5,7 @@ from datetime import date
 import pytest
 
 from app.engine.split import DAYS_OF_WEEK, date_of, week_split
-from app.models import ExerciseHistory
+from app.models import ExerciseHistory, ExerciseTemplate
 from app.services import planning
 from app.services.planning import PlanningError
 from conftest import approved_plan, workout
@@ -123,6 +123,23 @@ def test_claude_cannot_set_numbers_the_engine_owns(db, draft):
     assert bench() == (3, 9, 150)
     planning.set_coaching(db, draft, {"chest_compound-1": "hold"}, {}, None)
     assert bench() == (3, 8, 150)
+
+
+@pytest.mark.parametrize("equipment, borrowed", [("machine", True), ("dumbbell", False), ("none", False)])
+def test_a_new_exercise_only_borrows_weight_from_the_same_equipment(db, draft, equipment, borrowed):
+    db.query(ExerciseTemplate).update({"equipment": "machine"})
+    db.query(ExerciseTemplate).filter_by(template_id="core-2").update({"equipment": equipment})
+    db.add(ExerciseHistory(exercise_template_id="core-1", exercise_name="cable crunch", slot="core",
+                           workout_date=date(2026, 12, 7), week_number=4,
+                           sets_data=[{"reps": 9, "load_lbs": 170, "completed": True}] * 3))
+    db.commit()
+    picks = first_options(db, draft)
+    picks["monday"]["core"] = "core-2"
+    planning.set_picks(db, draft, picks)
+    ex = next(e for e in draft.plan_json["days"][1]["exercises"] if e["slot"] == "core")
+    cold = {c["exercise_template_id"] for c in planning.coaching_menu(db, draft)["cold_start"]}
+    assert (ex["sets"][0]["load_lbs"] == 170) == borrowed
+    assert ("core-2" in cold) != borrowed
 
 
 # Nothing reaches Hevy without an approval of exactly what was shown

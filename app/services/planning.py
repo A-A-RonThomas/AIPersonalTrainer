@@ -340,6 +340,11 @@ class EvalContext:
 
     def __init__(self, db: Session, plan_json: dict):
         self.history = history_for(db, plan_json["week_number"])
+        self.equipment = {t.template_id: t.equipment for t in db.query(ExerciseTemplate)}
+        # The slot-level decision comes from the slot's most recent session (see evaluation._latest).
+        self.slot_source: dict[str, str] = {}
+        for h in sorted(self.history, key=lambda h: (h.week_number, h.workout_date)):
+            self.slot_source[h.slot] = h.exercise_template_id
         self.goal = plan_json["goal"]
         self.prescriptions = prescriptions_for(db)
         self.id_map, self.slot_map, self.id_alts, self.slot_alts = build_eval_map(
@@ -359,14 +364,26 @@ class EvalContext:
             else:
                 self.slot_map[key] = overridden
 
+    def borrows_from_slot(self, tid: str, slot: str) -> bool:
+        """An exercise with no history of its own takes the weight of the slot's last exercise only
+        when both use the same equipment. Cable crunch weight on a hanging knee raise, or cable
+        fly weight on dumbbells, is wrong; those start fresh instead (cold start)."""
+        source = self.slot_source.get(slot)
+        mine = self.equipment.get(tid)
+        return bool(source and mine and mine != "none" and self.equipment.get(source) == mine)
+
     def review_key(self, tid: str, slot: str) -> str | None:
         """Key under which this exercise's progression can be reviewed, mirroring decision() precedence."""
         if self.id_map.get(tid) is not None:
             return tid if tid in self.id_alts else None
+        if not self.borrows_from_slot(tid, slot):
+            return None
         return slot if slot in self.slot_alts else None
 
     def decision(self, tid: str, slot: str) -> ProgressionDecision | None:
-        return self.id_map.get(tid) or self.slot_map.get(slot)
+        if self.id_map.get(tid) is not None:
+            return self.id_map[tid]
+        return self.slot_map.get(slot) if self.borrows_from_slot(tid, slot) else None
 
 
 def _assign_supersets(day: dict) -> None:

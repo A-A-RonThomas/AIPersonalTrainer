@@ -52,8 +52,9 @@ Weekly flow (when the user asks to plan/generate next week):
      compounds back to "hold"; "mixed" counts only alongside a fatigue/pain note or grindy history;
      "normal", "unknown" and "unavailable" change nothing. Recovery alone never justifies a deload,
      and good recovery never justifies doing more. If it changed a decision, say so in trainer_notes.
-   - cold_start_loads: a starting load_lbs for each cold-start exercise, inferred from same-day
-     priced loads via typical strength ratios (e.g. row vs bench, curl vs overhead press). Be
+   - cold_start_loads: a starting load_lbs for each cold-start exercise (no history of its own, and
+     the slot's last exercise used different equipment), inferred from same-day priced loads and its
+     slot_history via typical strength ratios (e.g. row vs bench, curl vs overhead press). Be
      conservative, round to 5 lbs, 45 lbs minimum for barbell compounds, 0 for bodyweight.
    - trainer_notes: 3-5 sentences, trainer voice, direct (not motivational-poster), explaining the
      key changes and why — reference the engine's reasons and any downgrades you made.
