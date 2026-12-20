@@ -9,7 +9,7 @@ button can call it, which keeps "nothing writes to Hevy until explicit approval"
 """
 
 import json
-from datetime import date
+from datetime import date, timedelta
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -128,6 +128,7 @@ def prepare_week(notes: str = "", profile: str = "", start_date: str = "") -> st
             "profile": plan.plan_json["_generation"]["profile"],
             "notes": notes or None,
             "recovery": health.recovery_for_plan(plan.plan_json["_generation"]["profile"]),
+            "logged_last_14_days": planning.workout_history(db, date.today() - timedelta(days=13), date.today()),
             **planning.selection_menu(db, plan),
             "next": "Call choose_exercises with picks = {day_of_week: {slot: template_id}} for every lifting day.",
         })
@@ -250,6 +251,21 @@ def get_todays_workout() -> CallToolResult:
         return _day_result(plan, today.strftime("%A").lower(), health.recovery_last_night(profile))
 
 
+def get_workout_history(days: int = 28, exercise: str = "") -> str:
+    """The user's logged workouts from Hevy, newest synced first: each exercise's sets as reps x lbs,
+    next to what the approved plan prescribed. Use it to see what the user actually lifted, e.g.
+    when they went heavier or lighter than planned, or to answer questions about past training.
+
+    days: how far back, 1-365. exercise: optional part of an exercise name, e.g. "bench"."""
+    if not 1 <= days <= 365:
+        raise PlanningError("days must be from 1 to 365.")
+    with _db() as db:
+        planning.sync_recent_workouts(db, HevyClient(settings.hevy_api_key), weeks_back=min(52, days // 7 + 1))
+        today = date.today()
+        sessions = planning.workout_history(db, today - timedelta(days=days - 1), today, exercise)
+        return _json({"sessions": sessions} if sessions else {"sessions": [], "note": "Nothing logged in that range."})
+
+
 def get_daily_health(start_date: str = "", end_date: str = "") -> str:
     """The user's own Garmin data per day: steps, calories burned (total/active/resting), sleep,
     HRV, resting heart rate, stress, and body battery. Not just for training: use it for any
@@ -356,6 +372,7 @@ _register(choose_exercises)
 _register(get_coaching_menu, annotations=READ_ONLY)
 _register(list_plans, annotations=READ_ONLY)
 _register(list_slot_options, annotations=READ_ONLY)
+_register(get_workout_history, annotations=READ_ONLY)
 _register(get_daily_health, annotations=READ_ONLY)
 _register(swap_exercise)
 _register(move_workout)

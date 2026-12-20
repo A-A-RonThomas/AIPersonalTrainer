@@ -15,9 +15,9 @@ def session(sets, week=1):
     )
 
 
-def decide(*sessions, goal="hypertrophy", planned=None):
-    """planned: (reps, lbs) the approved plans prescribed, every week."""
-    rx = {(s.week_number, "x"): planned for s in sessions} if planned else {}
+def decide(*sessions, goal="hypertrophy", planned=None, planned_goal=None):
+    """planned: (reps, lbs) the approved plans prescribed, every week, under planned_goal (default: goal)."""
+    rx = {(s.week_number, "x"): (*planned, planned_goal or goal) for s in sessions} if planned else {}
     d = evaluate_exercise("x", "s", list(sessions), goal, rx)
     return d.action, d.new_sets, d.new_reps, d.new_load_lbs
 
@@ -57,15 +57,24 @@ def test_extra_reps_on_one_set_do_not_inflate_the_target():
 
 
 @pytest.mark.parametrize("done, planned, expected", [
-    ((6, 225), (8, 205), ("progress_reps", 3, 7, 225)),
-    ((12, 50), (6, 55), ("progress_load", 3, 6, 55)),
+    ([(6, 225)] * 3, (8, 205), ("progress_reps", 3, 7, 225)),
+    ([(12, 50)] * 3, (6, 55), ("progress_load", 3, 6, 55)),
+    ([(8, 225), (7, 225), (6, 225)], (8, 205), ("hold", 3, 7, 225)),
 ])
 def test_a_different_weight_than_planned_builds_from_the_weight_lifted(done, planned, expected):
-    assert decide(session([done] * 3), planned=planned) == expected
+    assert decide(session(done), planned=planned) == expected
 
 
-def test_switching_to_a_higher_rep_goal_cuts_load_once():
-    assert decide(session([(5, 200)] * 5)) == ("transition", 5, 6, 140)
+@pytest.mark.parametrize("done", [[(7, 185), (7, 185), (5, 185)], [(5, 185), (5, 185), (7, 185)]])
+def test_going_heavier_never_reads_as_a_goal_switch(done):
+    """7/7/5 at 185 against a 7 x 165 plan once read as a 5-rep target and cut bench to 130."""
+    action, sets, reps, load = decide(session(done), planned=(7, 165))
+    assert action == "hold" and load == 185 and reps >= 6
+
+
+@pytest.mark.parametrize("planned", [None, (5, 200)])
+def test_switching_to_a_higher_rep_goal_cuts_load_once(planned):
+    assert decide(session([(5, 200)] * 5), planned=planned, planned_goal="strength") == ("transition", 5, 6, 140)
 
 
 @pytest.mark.parametrize("sets, action, choices", [
@@ -74,5 +83,6 @@ def test_switching_to_a_higher_rep_goal_cuts_load_once():
     ([(8, 100), (8, 90), (8, 80)], "deload", set()),
 ])
 def test_claude_is_only_offered_more_conservative_options(sets, action, choices):
-    decision, alternatives = evaluate_exercise_with_alternatives("x", "s", [session(sets)], "hypertrophy", {(1, "x"): (8, 100)})
+    rx = {(1, "x"): (8, 100, "hypertrophy")}
+    decision, alternatives = evaluate_exercise_with_alternatives("x", "s", [session(sets)], "hypertrophy", rx)
     assert decision.action == action and set(alternatives) == choices

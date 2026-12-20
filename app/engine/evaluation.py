@@ -11,14 +11,15 @@ like any other exercise. In steady state (no goal switch) this never fires, sinc
 every progression decision already keeps reps >= the active scheme's rep_min.
 
 Each logged set is scored against the rep target the approved plan prescribed
-for that week (prescriptions: {(week_number, template_id): (reps, load_lbs)}),
+for that week (prescriptions: {(week_number, template_id): (reps, load_lbs, goal)}),
 as long as it was done at the prescribed load. Hevy records
 only what was done — no target — so without the plan every set "hit" its own rep
 count and a 6/6/10 session against a 3x6 target read as a clean 10-rep week.
 History with no matching plan (pre-app, or outside any approved week), or done at
 a different load than planned (6 reps at 225 says nothing about a 205x8 target), falls back
-to the lowest rep count among the top-load sets, so progression builds from the
-weakest full-load set rather than the best one — see _target_reps.
+to the middle rep count among the top-load sets, so one short set reads as a miss rather
+than as the target — see _target_reps. A session done against a plan for the active goal
+never reads below that goal's rep floor, so going heavier can't trigger the goal-switch cut.
 
 A set logged at a lighter load than the heaviest one in the same session counts
 as failed regardless of reps hit at that lighter weight — see _sets_from_history.
@@ -55,7 +56,7 @@ def _max_load(h: ExerciseHistory) -> float:
     return max((s.get("load_lbs") or 0) for s in h.sets_data)
 
 
-Prescriptions = dict[tuple[int, str], tuple[int, float]]
+Prescriptions = dict[tuple[int, str], tuple[int, float, str]]
 
 
 def _by_recency(history: list[ExerciseHistory]) -> list[ExerciseHistory]:
@@ -71,17 +72,17 @@ def _missed(h: ExerciseHistory, target_reps: int) -> bool:
     return any(s.reps_completed < s.reps_prescribed for s in _sets_from_history(h, target_reps))
 
 
-def _missed_previous_session(history: list[ExerciseHistory], prescriptions: Prescriptions) -> bool:
+def _missed_previous_session(history: list[ExerciseHistory], prescriptions: Prescriptions, goal: str | None = None) -> bool:
     """Did the session before the latest one — same exercise, same load, same rep target —
     also miss reps? Two misses in a row at one prescription is what earns a deload; a
     single off day only earns a hold."""
     ordered = _by_recency(history)
     last = ordered[0]
-    target, load = _target_reps(last, prescriptions), _max_load(last)
+    target, load = _target_reps(last, prescriptions, goal), _max_load(last)
     for prev in ordered[1:]:
         if prev.exercise_template_id != last.exercise_template_id:
             continue
-        same_rx = _max_load(prev) == load and _target_reps(prev, prescriptions) == target
+        same_rx = _max_load(prev) == load and _target_reps(prev, prescriptions, goal) == target
         return same_rx and _missed(prev, target)
     return False
 
@@ -89,17 +90,27 @@ def _missed_previous_session(history: list[ExerciseHistory], prescriptions: Pres
 def planned_reps(h: ExerciseHistory, prescriptions: Prescriptions) -> int | None:
     """The approved plan's rep target for this session, or None if it was done off-plan
     (no matching plan, or a different load than prescribed)."""
-    reps, load = prescriptions.get((h.week_number, h.exercise_template_id), (None, 0))
+    reps, load, _goal = prescriptions.get((h.week_number, h.exercise_template_id), (None, 0, None))
     return reps if reps and round5(load) == round5(_max_load(h)) else None
 
 
-def _target_reps(h: ExerciseHistory, prescriptions: Prescriptions) -> int:
-    """The rep target this session was performed against."""
+def _target_reps(h: ExerciseHistory, prescriptions: Prescriptions, goal: str | None = None) -> int:
+    """The rep target this session was performed against.
+
+    Off plan (no plan, or a different load), the middle rep count of the top-load sets: 7/7/5
+    reads as a 7-rep target with one miss. If a plan for the active goal covered the session,
+    the target is kept inside that goal's rep band. Only sessions done under another goal (or
+    none) can read below it, and those get the one-time goal-switch transition."""
     planned = planned_reps(h, prescriptions)
     if planned:
         return planned
     top = _max_load(h)
-    return min(((s.get("reps") or 0) for s in h.sets_data if (s.get("load_lbs") or 0) >= top), default=0)
+    reps = sorted((s.get("reps") or 0) for s in h.sets_data if (s.get("load_lbs") or 0) >= top)
+    target = reps[(len(reps) - 1) // 2] if reps else 0
+    plan = prescriptions.get((h.week_number, h.exercise_template_id))
+    if goal and plan and plan[2] == goal:
+        target = max(target, get_scheme(goal).rep_min)
+    return target
 
 
 def _sets_from_history(h: ExerciseHistory, target_reps: int) -> list[SetResult]:
@@ -142,7 +153,7 @@ def evaluate_exercise(
 
     prescriptions = prescriptions or {}
     last = _latest(history)
-    current_reps = _target_reps(last, prescriptions)
+    current_reps = _target_reps(last, prescriptions, goal)
     sets = _sets_from_history(last, current_reps)
     current_load = _max_load(last)
     current_sets = len(sets)
@@ -157,7 +168,7 @@ def evaluate_exercise(
 
     return evaluate_sets(
         sets, current_reps, current_sets, current_load, scheme,
-        missed_previous_session=_missed_previous_session(history, prescriptions),
+        missed_previous_session=_missed_previous_session(history, prescriptions, goal),
         dropped_sets=dropped,
     )
 
@@ -180,7 +191,7 @@ def evaluate_exercise_with_alternatives(
     scheme = get_scheme(goal)
     last = _latest(history)
     current_load = _max_load(last)
-    current_reps = _target_reps(last, prescriptions or {})
+    current_reps = _target_reps(last, prescriptions or {}, goal)
     current_sets = len(last.sets_data)
 
     alternatives = {"deload": deload_alternative(current_reps, current_sets, current_load, scheme)}

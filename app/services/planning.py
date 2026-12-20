@@ -106,7 +106,7 @@ def history_for(db: Session, week_number: int) -> list[ExerciseHistory]:
 
 
 def prescriptions_for(db: Session) -> Prescriptions:
-    """{(week_number, template_id): (prescribed reps, load)} from approved plans — the rep target each
+    """{(week_number, template_id): (prescribed reps, load, goal)} from approved plans — the rep target each
     logged session is scored against (Hevy records only what was actually done)."""
     rx: Prescriptions = {}
     for p in db.query(WeeklyPlan).filter(WeeklyPlan.status == "approved"):
@@ -114,8 +114,33 @@ def prescriptions_for(db: Session) -> Prescriptions:
             for ex in d.get("exercises", []):
                 if ex.get("sets") and ex["sets"][0].get("reps"):
                     first = ex["sets"][0]
-                    rx.setdefault((p.week_number, ex["exercise_template_id"]), (first["reps"], first.get("load_lbs") or 0))
+                    rx.setdefault((p.week_number, ex["exercise_template_id"]), (first["reps"], first.get("load_lbs") or 0, p.goal))
     return rx
+
+
+def workout_history(db: Session, start: date, end: date, exercise: str = "") -> list[dict]:
+    """Logged sessions, oldest first, each next to what the approved plan prescribed for it."""
+    planned: dict[tuple[int, str], str] = {}
+    for p in db.query(WeeklyPlan).filter(WeeklyPlan.status == "approved").order_by(WeeklyPlan.id):
+        for d in p.plan_json.get("days", []):
+            for ex in d.get("exercises", []):
+                sets = ex.get("_full_sets") or ex.get("sets") or []
+                if sets and sets[0].get("reps"):
+                    planned[(p.week_number, ex["exercise_template_id"])] = f"{len(sets)}x{sets[0]['reps']} @ {sets[0].get('load_lbs') or 0}"
+    q = db.query(ExerciseHistory).filter(ExerciseHistory.workout_date >= start, ExerciseHistory.workout_date <= end)
+    if exercise.strip():
+        q = q.filter(ExerciseHistory.exercise_name.ilike(f"%{exercise.strip()}%"))
+    return [
+        {
+            "date": r.workout_date.isoformat(),
+            "week": r.week_number or None,
+            "exercise": r.exercise_name,
+            "done": ", ".join(f"{s.get('reps') or 0}x{s.get('load_lbs') or 0}" for s in r.sets_data),
+            "planned": planned.get((r.week_number, r.exercise_template_id)),
+            **({"lighter_day": True} if r.eased else {}),
+        }
+        for r in q.order_by(ExerciseHistory.workout_date, ExerciseHistory.id)
+    ]
 
 
 def lifting_days(plan_json: dict) -> list[dict]:

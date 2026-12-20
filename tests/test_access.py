@@ -17,7 +17,7 @@ import app.mcp_server.server as server
 from app import main
 from app.mcp_server.auth import RequireApiKey
 from app.services import health
-from conftest import approved_plan
+from conftest import approved_plan, workout
 
 KEY = "k" * 43
 
@@ -92,6 +92,24 @@ def test_a_week_from_plan_to_approval(db, hevy, set_today, monkeypatch):
         assert approved.structured_content["status"] == "approved"
     with_client(run)
     assert len(hevy.calls) == 4
+
+
+def test_claude_can_see_what_was_actually_lifted(db, hevy, set_today):
+    set_today(2026, 12, 19)
+    approved_plan(db, 4, date(2026, 12, 13), {"wednesday": ("upper", {"chest_compound-1": (3, 7, 165)})})
+    hevy.workouts = [
+        workout("W4 Upper — Dec 16", "2026-12-16T17:00:00+00:00", {"chest_compound-1": [(7, 185), (7, 185), (5, 185)]}),
+        workout("Old lift", "2026-10-01T17:00:00+00:00", {"bicep-1": [(10, 50)]}),
+    ]
+
+    async def run(client):
+        result = await client.call_tool("get_workout_history", {"days": 14})
+        return json.loads(text(result))
+    assert with_client(run)["sessions"] == [{
+        "date": "2026-12-16", "week": 4, "exercise": "chest_compound-1",
+        "done": "7x185, 7x185, 5x185", "planned": "3x7 @ 165",
+    }]
+    assert hevy.calls == []
 
 
 # The web pages
