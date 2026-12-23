@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from app.engine.evaluation import evaluate_exercise, evaluate_exercise_with_alternatives
+from app.engine.evaluation import evaluate_exercise
 from app.models import ExerciseHistory
 
 
@@ -114,14 +114,3 @@ def test_warm_up_sets_are_ignored():
     s = session([])
     s.sets_data = warm + work
     assert decide(s, planned=(8, 205)) == ("progress_reps", 3, 9, 205)
-
-
-@pytest.mark.parametrize("sets, action, choices", [
-    ([(8, 100)] * 3, "progress_reps", {"hold", "deload"}),
-    ([(8, 100), (7, 100), (8, 100)], "hold", {"deload"}),
-    ([(8, 100), (8, 90), (8, 80)], "deload", set()),
-])
-def test_claude_is_only_offered_more_conservative_options(sets, action, choices):
-    rx = {(1, "x"): (8, 100, "hypertrophy")}
-    decision, alternatives = evaluate_exercise_with_alternatives("x", "s", [session(sets)], "hypertrophy", rx)
-    assert decision.action == action and set(alternatives) == choices

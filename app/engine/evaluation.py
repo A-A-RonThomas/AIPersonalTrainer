@@ -1,5 +1,6 @@
 """
-Per-exercise weekly evaluation. All loads in lbs.
+Per-exercise weekly evaluation: the engine's suggestion, shown to Claude and on the card as a
+reference beside Claude's own prescription. All loads in lbs.
 
 Goal fork: endurance vs strength vs hypertrophy (see app.engine.progression.SCHEMES).
 The only special case is a one-time transition for any exercise whose most recent
@@ -28,13 +29,6 @@ as failed regardless of reps hit at that lighter weight — see _sets_from_histo
 This is what lets a mid-exercise weight drop trigger hold/deload instead of
 reading as a clean pass.
 
-build_eval_map also returns, alongside each default decision, a set of
-pre-computed conservative alternatives: hold/deload for exercises the engine
-proposes to progress, deload for exercises it holds. Those exist only so the Claude bounded-review step in
-the trainer layer can pick a more conservative option when history/notes
-justify it — Claude selects from this fixed menu, it never computes its own
-numbers, and decisions that are already deload/transition get no
-alternatives (nothing for Claude to soften further).
 """
 
 from app.engine.e1rm import current_e1rm, load_for, session_e1rm, working_sets
@@ -42,16 +36,12 @@ from app.engine.progression import (
     ProgressionDecision,
     SetResult,
     TRANSITION_RPE,
-    deload_alternative,
     evaluate_sets,
     floor5,
     get_scheme,
-    hold_alternative,
     round5,
 )
 from app.models import ExerciseHistory
-
-PROGRESSION_ACTIONS = {"progress_reps", "add_set", "progress_load"}
 
 
 def _max_load(h: ExerciseHistory) -> float:
@@ -190,68 +180,19 @@ def evaluate_exercise(
     )
 
 
-def evaluate_exercise_with_alternatives(
-    exercise_template_id: str,
-    slot: str,
-    history: list[ExerciseHistory],
-    goal: str = "endurance",
-    prescriptions: Prescriptions | None = None,
-) -> tuple[ProgressionDecision, dict[str, ProgressionDecision]]:
-    """Like evaluate_exercise, but also returns the review menu: a progression can be pulled
-    back to hold or deload, a hold can be pulled back to deload (e.g. a pain note on a lift
-    that's already struggling). Deloads and transitions get no menu — nothing more conservative."""
-    decision = evaluate_exercise(exercise_template_id, slot, history, goal, prescriptions)
-    reviewable = decision.action in PROGRESSION_ACTIONS or (decision.action == "hold" and decision.new_load_lbs > 0)
-    if not reviewable or not history:
-        return decision, {}
-
-    scheme = get_scheme(goal)
-    last = _latest(history)
-    current_load = _max_load(last)
-    current_reps = _target_reps(last, prescriptions or {}, goal)
-    current_sets = len(working_sets(last.sets_data))
-
-    alternatives = {"deload": deload_alternative(current_reps, current_sets, current_load, scheme)}
-    if decision.action in PROGRESSION_ACTIONS:
-        alternatives = {"hold": hold_alternative(current_reps, current_sets, current_load), **alternatives}
-    return decision, alternatives
-
-
 def build_eval_map(
     history_rows: list[ExerciseHistory],
     goal: str = "endurance",
     prescriptions: Prescriptions | None = None,
-) -> tuple[
-    dict[str, ProgressionDecision],
-    dict[str, ProgressionDecision],
-    dict[str, dict[str, ProgressionDecision]],
-    dict[str, dict[str, ProgressionDecision]],
-]:
+) -> tuple[dict[str, ProgressionDecision], dict[str, ProgressionDecision]]:
+    """The engine's decision per exercise (by template_id) and per slot (from the slot's latest session)."""
     from collections import defaultdict
 
     by_id: dict[str, list[ExerciseHistory]] = defaultdict(list)
     by_slot: dict[str, list[ExerciseHistory]] = defaultdict(list)
-    id_to_slot: dict[str, str] = {}
-
     for row in history_rows:
         by_id[row.exercise_template_id].append(row)
         by_slot[row.slot].append(row)
-        id_to_slot[row.exercise_template_id] = row.slot
-
-    id_map: dict[str, ProgressionDecision] = {}
-    id_alt_map: dict[str, dict[str, ProgressionDecision]] = {}
-    for eid, rows in by_id.items():
-        decision, alts = evaluate_exercise_with_alternatives(eid, id_to_slot[eid], rows, goal, prescriptions)
-        id_map[eid] = decision
-        if alts:
-            id_alt_map[eid] = alts
-
-    slot_map: dict[str, ProgressionDecision] = {}
-    slot_alt_map: dict[str, dict[str, ProgressionDecision]] = {}
-    for slot, rows in by_slot.items():
-        decision, alts = evaluate_exercise_with_alternatives("", slot, rows, goal, prescriptions)
-        slot_map[slot] = decision
-        if alts:
-            slot_alt_map[slot] = alts
-
-    return id_map, slot_map, id_alt_map, slot_alt_map
+    id_map = {eid: evaluate_exercise(eid, rows[0].slot, rows, goal, prescriptions) for eid, rows in by_id.items()}
+    slot_map = {slot: evaluate_exercise("", slot, rows, goal, prescriptions) for slot, rows in by_slot.items()}
+    return id_map, slot_map

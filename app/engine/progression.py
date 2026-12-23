@@ -142,24 +142,3 @@ def evaluate_sets(
         f"{failed}/{total} sets short of {current_reps} reps → repeating {current_sets}×{current_reps} @ {round5(load_lbs)} "
         f"(deloads if missed again)",
     )
-
-
-def hold_alternative(current_reps: int, current_sets: int, current_load: float) -> ProgressionDecision:
-    """Pre-computed conservative alternative to a proposed progression — used only by the
-    Claude bounded-review step, which may pick this instead of the engine's default but
-    can never invent its own numbers."""
-    return ProgressionDecision(
-        "hold", round5(current_load), current_reps, current_sets,
-        "coach review held back this week's progression",
-    )
-
-
-def deload_alternative(
-    current_reps: int, current_sets: int, current_load: float, scheme: ProgressionScheme,
-) -> ProgressionDecision:
-    """Pre-computed conservative alternative to a proposed progression or a hold — see hold_alternative."""
-    deload = round5(current_load * scheme.deload_factor)
-    return ProgressionDecision(
-        "deload", deload, scheme.rep_min, current_sets,
-        f"coach review deloaded this week — {deload} lbs, reset to {scheme.rep_min} reps",
-    )

@@ -133,3 +133,17 @@ def test_pages_load_and_the_today_page_can_switch(db, hevy, set_today, monkeypat
     assert hevy.calls == []
     assert web.post(url, data={"version": "lighter", "revision": revision}, follow_redirects=False).status_code == 303
     assert hevy.titles == [("PUT", "W4 Upper (light) — Dec 13")]
+
+
+def test_the_instructions_put_claude_in_charge_of_the_numbers_inside_the_limits():
+    from app.mcp_server.instructions import INSTRUCTIONS
+    text_ = " ".join(INSTRUCTIONS.split()).lower()
+    for gone in ("never write sets", "you never write", "never more aggressive than the engine",
+                 "bounded review", "cold_start_loads", "accept"):
+        assert gone not in text_, gone
+    for rule in ("several sessions, not one good or bad day", "actually lifted, not what was planned",
+                 "engine_suggestion is a reference", "work the load out from the current e1rm",
+                 "never a reason on its own", "it never justifies a deload by itself", "missing or low confidence",
+                 "fix every listed error and call finalize_week again",
+                 "you can never approve a week, push anything to hevy", "never say or imply you have done them"):
+        assert rule in text_, rule

@@ -1,7 +1,8 @@
 """
 MCP server: exposes the trainer to a Claude Pro chat (Claude Desktop) in place of the old
-Anthropic API calls. Claude is the qualitative layer; every tool funnels its input through
-app.services.planning, which validates against engine-built menus.
+Anthropic API calls. Claude writes each week's prescriptions; every tool funnels its input through
+app.services.planning, which supplies the evidence and rejects anything outside the hard limits
+(app.engine.validation) or off the exercise menus.
 
 The week renders as an MCP App (ui://trainer/week.html) inline in the chat. approve_week is
 app-only (visibility=["app"]): the host hides it from the model and only the card's Approve
@@ -57,7 +58,7 @@ def _db():
 
 
 def _tool_errors(fn: Callable) -> Callable:
-    """Engine rejections go back to Claude as readable tool errors so it can correct and retry."""
+    """Rejections go back to Claude as readable tool errors so it can correct and retry."""
     @wraps(fn)
     def wrapper(*args, **kwargs):
         try:
@@ -104,12 +105,12 @@ EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint
 # ------------------------------------------------------------------ #
 
 def prepare_week(notes: str = "", profile: str = "", start_date: str = "") -> str:
-    """Start planning a week (Sunday to Saturday): syncs completed workouts from Hevy, runs the deterministic
-    evaluation, and creates a fresh draft (replacing any existing draft for that week).
-    Returns plan_id, the goal and the limits every prescription must pass, per-day slot menus of enabled exercises to pick from,
-    and exercise_evidence: for each option trained in the last 8 weeks, its sessions (planned vs done,
-    RPE, e1RM), current e1RM with confidence and trend, notes, past prescriptions with their outcomes,
-    and the engine's reference suggestion.
+    """Start planning a week (Sunday to Saturday): syncs completed workouts from Hevy and creates a
+    fresh draft (replacing any existing draft for that week). Returns plan_id, the goal, the limits
+    every prescription must pass, the recovery block, per-day slot menus of enabled exercises, and
+    exercise_evidence: for each option trained in the last 8 weeks (or prescribed before), its
+    sessions (planned vs done, RPE, e1RM), current e1RM with confidence and trend, notes, past
+    prescriptions with their outcomes, and the engine's suggestion (a reference only).
 
     notes: the user's freeform notes for the week (pain, boredom, fatigue, schedule) — optional.
     profile: exercise profile name; required when profiles exist (the error lists them).
@@ -144,7 +145,7 @@ def choose_exercises(plan_id: int, picks: dict[str, dict[str, str]]) -> str:
     picks = {"sunday": {"chest_compound": "<template_id>", ...}, ...}. Each template_id must be an
     enabled option for that slot (from prepare_week / list_slot_options). Rejects the whole call
     with a list of problems if anything is off-menu. Returns the exercises to prescribe, each with
-    the engine's reference suggestion; their evidence is in prepare_week's exercise_evidence."""
+    its limits and the engine's suggestion; their evidence is in prepare_week's exercise_evidence."""
     with _db() as db:
         plan = planning.set_picks(db, planning.get_plan(db, plan_id), picks)
         return _json({
@@ -155,9 +156,10 @@ def choose_exercises(plan_id: int, picks: dict[str, dict[str, str]]) -> str:
 
 
 def get_coaching_menu(plan_id: int) -> str:
-    """Every exercise on a plan with its current prescription (or that it needs one), the engine's
-    reference suggestion, whether it has usable history, and its evidence (sessions, RPE, e1RM,
-    notes). Use it after a swap, or whenever you need the evidence again."""
+    """Every exercise on a plan with its current prescription (or that it needs one), its limits,
+    any pain flag, the engine's suggestion, whether it has usable history, and its evidence
+    (sessions, RPE, e1RM, notes, past prescriptions and outcomes). Use it after a swap, or whenever
+    you need the evidence again."""
     with _db() as db:
         return _json(planning.prescription_menu(db, planning.get_plan(db, plan_id), evidence=True))
 
@@ -168,12 +170,14 @@ def finalize_week(
     trainer_notes: str | None = None,
     pain_flags: list[str] | None = None,
 ) -> CallToolResult:
-    """Submit the week's prescriptions and render the week for the user to approve.
+    """Submit your prescriptions for the week and render it as a card for the user to approve.
 
     prescriptions: one entry per exercise: day, slot, template_id, sets, reps, load_lbs,
-      target_rpe and reason. Entries merge with earlier calls, so after a swap send just that
-      exercise. The whole week is checked at once: if anything fails, nothing is saved and every
-      error comes back as {day, slot, rule, submitted, allowed, message}. Fix them all and resubmit.
+      target_rpe and reason (the evidence behind the numbers; for an exercise with no history,
+      name the lift you compared it to). Entries merge with earlier calls, so after a swap send
+      just that exercise. The whole week is checked at once against the limits: if anything fails,
+      nothing is saved and every error comes back as {day, slot, rule, submitted, allowed, message}.
+      Fix every one and call again.
     trainer_notes: 3-5 sentence trainer-voice summary of the week's changes.
     pain_flags: template_ids or slots with an active pain note; no load or implied e1RM increase is
       allowed on them. Replaces earlier flags. Flags the server finds in the notes always apply.
@@ -239,8 +243,8 @@ def swap_exercise(plan_id: int, day_of_week: str, slot: str, template_id: str) -
 
 def move_workout(plan_id: int, from_day: str, to_day: str) -> str:
     """Move a workout to another day by swapping the two days' contents (e.g. thursday's lower
-    day onto a rest friday makes thursday the rest day). Doesn't redraw the card — call
-    show_week once after finishing a batch of edits."""
+    day onto a rest friday makes thursday the rest day). Prescriptions move with their days.
+    Doesn't redraw the card: call show_week once after finishing a batch of edits."""
     with _db() as db:
         plan = planning.move_workout(db, planning.get_plan(db, plan_id), from_day, to_day)
         layout = ", ".join(f"{d['day_of_week'][:3]} {d['type']}" for d in plan.plan_json["days"])
@@ -260,8 +264,8 @@ def get_todays_workout() -> CallToolResult:
 
 
 def get_workout_history(days: int = 28, exercise: str = "") -> str:
-    """The user's logged workouts from Hevy, newest synced first: each exercise's sets as reps x lbs,
-    next to what the approved plan prescribed. Use it to see what the user actually lifted, e.g.
+    """The user's logged workouts from Hevy: each exercise's working sets as reps x lbs (with "@RPE"
+    where logged; warm-ups left out), next to what the approved plan prescribed. Use it to see what the user actually lifted, e.g.
     when they went heavier or lighter than planned, or to answer questions about past training.
 
     days: how far back, 1-365. exercise: optional part of an exercise name, e.g. "bench"."""

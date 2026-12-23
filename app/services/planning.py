@@ -27,7 +27,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import settings
 from app.engine.e1rm import current_e1rm, session_e1rm, working_sets
-from app.engine.evaluation import Prescriptions, build_eval_map, planned_reps
+from app.engine.evaluation import Prescriptions, build_eval_map
 from app.engine.limits import Limits, load_limits
 from app.engine.progression import ProgressionDecision, round5
 from app.engine.skeleton import ANCHOR_SLOTS, DAY_TYPE_SLOTS, SUPERSET_PAIRS
@@ -36,7 +36,6 @@ from app.engine.validation import Entry, Lift, lift_limits, scan_pain, validate_
 from app.hevy.adapter import LIGHT_MARK, HevyClient
 from app.models import ExerciseHistory, ExerciseProfile, ExerciseTemplate, Prescription, ProgramState, WeeklyPlan
 
-PROGRESSION_ACTIONS = {"progress_reps", "add_set", "progress_load"}
 HISTORY_WEEKS = 4
 EVIDENCE_WEEKS = 8  # how far back prepare_week's per-exercise evidence reaches
 SYNC_WEEKS = EVIDENCE_WEEKS + 1
@@ -432,7 +431,7 @@ def exercise_evidence(db: Session, plan: WeeklyPlan, only: set[str] | None = Non
     ):
         rows[r.exercise_template_id].append(r)
     planned = planned_by_week(db)
-    engine, _, _, _ = build_eval_map(history_for(db, plan.week_number), plan.goal, prescriptions_for(db))
+    engine, _ = build_eval_map(history_for(db, plan.week_number), plan.goal, prescriptions_for(db))
     prior = past_prescriptions(db, set(names), exclude_plan=plan.id) if past else {}
 
     out: dict[str, dict] = {}
@@ -613,7 +612,7 @@ class EvalContext:
             self.slot_source[h.slot] = h.exercise_template_id
         self.goal = plan_json["goal"]
         self.prescriptions = prescriptions_for(db)
-        self.id_map, self.slot_map, _, _ = build_eval_map(self.history, self.goal, self.prescriptions)
+        self.id_map, self.slot_map = build_eval_map(self.history, self.goal, self.prescriptions)
 
     def borrows_from_slot(self, tid: str, slot: str) -> bool:
         """An exercise with no history of its own takes the weight of the slot's last exercise only

@@ -74,7 +74,7 @@
 <div class="card" style="margin-top:2rem;">
   {% if view.stage != "ready" %}
     <div class="card-header">In progress</div>
-    <p style="color:#888; font-size:0.85rem;">Claude is still building this week (exercise picks / coaching review).</p>
+    <p style="color:#888; font-size:0.85rem;">Claude is still building this week (exercise picks / prescriptions).</p>
   {% elif view.status == "draft" or view.unpushed_changes %}
     <div class="card-header">{{ "Approve & push to Hevy" if view.status == "draft" else "Push changes to Hevy" }}</div>
     <p style="color:#888; font-size:0.85rem; margin-bottom:1rem;">
