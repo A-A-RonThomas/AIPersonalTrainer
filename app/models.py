@@ -96,7 +96,7 @@ class ExerciseHistory(Base):
     slot: Mapped[str] = mapped_column(String(100))  # e.g. "chest_compound"
     workout_date: Mapped[date] = mapped_column(Date)
     week_number: Mapped[int] = mapped_column(Integer)
-    sets_data: Mapped[list] = mapped_column(JSONB)  # [{reps, load_kg, completed}]
-    notes: Mapped[str | None] = mapped_column(Text)
+    sets_data: Mapped[list] = mapped_column(JSONB)  # [{reps, load_lbs, completed, set_type, rpe}]; rpe None when not logged
+    notes: Mapped[str | None] = mapped_column(Text)  # the exercise's note on that workout in Hevy
     hevy_workout_id: Mapped[str | None] = mapped_column(String(100))
     eased: Mapped[bool] = mapped_column(default=False, server_default="false")  # done as the lighter version; not evaluated

@@ -105,7 +105,9 @@ EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint
 def prepare_week(notes: str = "", profile: str = "", start_date: str = "") -> str:
     """Start planning a week (Sunday to Saturday): syncs completed workouts from Hevy, runs the deterministic
     evaluation, and creates a fresh draft (replacing any existing draft for that week).
-    Returns plan_id, the goal, and per-day slot menus of enabled exercises to pick from.
+    Returns plan_id, the goal and its rep ranges, per-day slot menus of enabled exercises to pick from,
+    and exercise_evidence: for each option trained in the last 8 weeks, its sessions (planned vs done,
+    RPE, e1RM), current e1RM with confidence and trend, notes, and the engine's reference suggestion.
 
     notes: the user's freeform notes for the week (pain, boredom, fatigue, schedule) — optional.
     profile: exercise profile name; required when profiles exist (the error lists them).
@@ -128,7 +130,8 @@ def prepare_week(notes: str = "", profile: str = "", start_date: str = "") -> st
             "profile": plan.plan_json["_generation"]["profile"],
             "notes": notes or None,
             "recovery": health.recovery_for_plan(plan.plan_json["_generation"]["profile"]),
-            "logged_last_14_days": planning.workout_history(db, date.today() - timedelta(days=13), date.today()),
+            "rep_ranges": planning.rep_ranges(state.goal),
+            "exercise_evidence": planning.exercise_evidence(db, plan),
             **planning.selection_menu(db, plan),
             "next": "Call choose_exercises with picks = {day_of_week: {slot: template_id}} for every lifting day.",
         })

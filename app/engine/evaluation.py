@@ -3,12 +3,14 @@ Per-exercise weekly evaluation. All loads in lbs.
 
 Goal fork: endurance vs strength vs hypertrophy (see app.engine.progression.SCHEMES).
 The only special case is a one-time transition for any exercise whose most recent
-history shows fewer reps than the *active* scheme's rep_min — e.g. switching from
-strength (4-6 reps) into hypertrophy (6-12) or endurance (12-20): that gets a load
-cut and a rep reset up to the new scheme's floor instead of normal double
-progression (which would otherwise just +1 the old reps), after which it behaves
-like any other exercise. In steady state (no goal switch) this never fires, since
-every progression decision already keeps reps >= the active scheme's rep_min.
+rep target falls outside the *active* scheme's band — a goal switch in either direction,
+e.g. hypertrophy (6-12) into strength (4-6) or strength into endurance (12-20). Its load is
+repriced from the exercise's current e1RM for the bottom of the new band at RPE 8 (never
+above the last load under endurance), whatever the last session's outcome. Without it, a
+hold repeated 3x7 under strength, and a clean 3x11 read as "hit the 6-rep cap" and became
++5 lbs x 4. In steady state it never fires: every decision keeps reps inside the band.
+
+Only working sets count (normal and failure); warm-ups and drop sets are ignored.
 
 Each logged set is scored against the rep target the approved plan prescribed
 for that week (prescriptions: {(week_number, template_id): (reps, load_lbs, goal)}),
@@ -35,12 +37,14 @@ numbers, and decisions that are already deload/transition get no
 alternatives (nothing for Claude to soften further).
 """
 
+from app.engine.e1rm import current_e1rm, load_for, session_e1rm, working_sets
 from app.engine.progression import (
     ProgressionDecision,
     SetResult,
-    TRANSITION_FACTOR,
+    TRANSITION_RPE,
     deload_alternative,
     evaluate_sets,
+    floor5,
     get_scheme,
     hold_alternative,
     round5,
@@ -51,9 +55,7 @@ PROGRESSION_ACTIONS = {"progress_reps", "add_set", "progress_load"}
 
 
 def _max_load(h: ExerciseHistory) -> float:
-    if not h.sets_data:
-        return 0.0
-    return max((s.get("load_lbs") or 0) for s in h.sets_data)
+    return max(((s.get("load_lbs") or 0) for s in working_sets(h.sets_data)), default=0.0)
 
 
 Prescriptions = dict[tuple[int, str], tuple[int, float, str]]
@@ -105,7 +107,7 @@ def _target_reps(h: ExerciseHistory, prescriptions: Prescriptions, goal: str | N
     if planned:
         return planned
     top = _max_load(h)
-    reps = sorted((s.get("reps") or 0) for s in h.sets_data if (s.get("load_lbs") or 0) >= top)
+    reps = sorted((s.get("reps") or 0) for s in working_sets(h.sets_data) if (s.get("load_lbs") or 0) >= top)
     target = reps[(len(reps) - 1) // 2] if reps else 0
     plan = prescriptions.get((h.week_number, h.exercise_template_id))
     if goal and plan and plan[2] == goal:
@@ -135,8 +137,27 @@ def _sets_from_history(h: ExerciseHistory, target_reps: int) -> list[SetResult]:
             load_lbs=s.get("load_lbs") or 0,
             completed=s.get("completed", False),
         )
-        for s in h.sets_data
+        for s in working_sets(h.sets_data)
     ]
+
+
+def _transition(history: list[ExerciseHistory], last: ExerciseHistory, current_reps: int, current_sets: int,
+                current_load: float, goal: str) -> ProgressionDecision:
+    """Reprice a lift whose reps fall outside the active band: bottom of the band at RPE 8, from
+    the exercise's current e1RM. Endurance never adds weight, even when the estimate allows it."""
+    scheme = get_scheme(goal)
+    same = [h for h in _by_recency(history) if h.exercise_template_id == last.exercise_template_id]
+    est = current_e1rm([session_e1rm(h.sets_data) for h in same])
+    new_load = floor5(load_for(est.value, scheme.rep_min, TRANSITION_RPE)) if est else 0
+    if scheme.load_increment == 0:
+        new_load = min(new_load, round5(current_load))
+    new_sets = max(1, min(current_sets, scheme.max_sets))
+    basis = f"e1RM {est.value:g}" if est else "no load logged"
+    return ProgressionDecision(
+        "transition", new_load, scheme.rep_min, new_sets,
+        f"{current_reps} reps is outside the {goal} range ({scheme.rep_min}-{scheme.rep_max}) → repriced from "
+        f"{basis}: {new_sets}×{scheme.rep_min} @ {new_load} lbs",
+    )
 
 
 def evaluate_exercise(
@@ -159,12 +180,8 @@ def evaluate_exercise(
     current_sets = len(sets)
     dropped = sum(1 for s in sets if s.load_lbs < current_load)
 
-    if current_reps and current_reps < scheme.rep_min:
-        new_load = round5(current_load * TRANSITION_FACTOR)
-        return ProgressionDecision(
-            "transition", new_load, scheme.rep_min, current_sets,
-            f"switching to {goal} scheme — {current_load}->{new_load} lbs, {scheme.rep_min} reps",
-        )
+    if current_reps and not scheme.rep_min <= current_reps <= scheme.rep_max:
+        return _transition(history, last, current_reps, current_sets, current_load, goal)
 
     return evaluate_sets(
         sets, current_reps, current_sets, current_load, scheme,
@@ -192,7 +209,7 @@ def evaluate_exercise_with_alternatives(
     last = _latest(history)
     current_load = _max_load(last)
     current_reps = _target_reps(last, prescriptions or {}, goal)
-    current_sets = len(last.sets_data)
+    current_sets = len(working_sets(last.sets_data))
 
     alternatives = {"deload": deload_alternative(current_reps, current_sets, current_load, scheme)}
     if decision.action in PROGRESSION_ACTIONS:

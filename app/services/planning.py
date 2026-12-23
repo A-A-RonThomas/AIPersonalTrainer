@@ -24,6 +24,7 @@ from sqlalchemy import desc
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.engine.e1rm import current_e1rm, session_e1rm, working_sets
 from app.engine.evaluation import Prescriptions, build_eval_map, planned_reps
 from app.engine.progression import ProgressionDecision, get_scheme, round5
 from app.engine.skeleton import ANCHOR_SLOTS, DAY_TYPE_SLOTS, SUPERSET_PAIRS
@@ -33,6 +34,9 @@ from app.models import ExerciseHistory, ExerciseProfile, ExerciseTemplate, Progr
 
 PROGRESSION_ACTIONS = {"progress_reps", "add_set", "progress_load"}
 HISTORY_WEEKS = 4
+EVIDENCE_WEEKS = 8  # how far back prepare_week's per-exercise evidence reaches
+SYNC_WEEKS = EVIDENCE_WEEKS + 1
+NOTE_CHARS = 200
 ROUTINE_TITLE_WEEK = re.compile(r"^W(\d+) ")  # "W18 Lower — Dec 8", as titled by the Hevy adapter
 TITLE_MATCH_DAYS = 14  # how far from its plan's start a workout's title week is still believed
 COLD_START_LOAD_MAX = 1000  # sanity cap on a Claude-inferred starting load
@@ -118,8 +122,8 @@ def prescriptions_for(db: Session) -> Prescriptions:
     return rx
 
 
-def workout_history(db: Session, start: date, end: date, exercise: str = "") -> list[dict]:
-    """Logged sessions, oldest first, each next to what the approved plan prescribed for it."""
+def planned_by_week(db: Session) -> dict[tuple[int, str], str]:
+    """{(week_number, template_id): "3x7 @ 185"} from approved plans."""
     planned: dict[tuple[int, str], str] = {}
     for p in db.query(WeeklyPlan).filter(WeeklyPlan.status == "approved").order_by(WeeklyPlan.id):
         for d in p.plan_json.get("days", []):
@@ -127,6 +131,20 @@ def workout_history(db: Session, start: date, end: date, exercise: str = "") -> 
                 sets = ex.get("_full_sets") or ex.get("sets") or []
                 if sets and sets[0].get("reps"):
                     planned[(p.week_number, ex["exercise_template_id"])] = f"{len(sets)}x{sets[0]['reps']} @ {sets[0].get('load_lbs') or 0}"
+    return planned
+
+
+def done_text(sets_data: list[dict]) -> str:
+    """Working sets as "7x185 @8": warm-ups and drop sets left out, "@" only where RPE was logged."""
+    return ", ".join(
+        f"{s.get('reps') or 0}x{s.get('load_lbs') or 0}" + (f" @{s['rpe']:g}" if s.get("rpe") is not None else "")
+        for s in working_sets(sets_data)
+    )
+
+
+def workout_history(db: Session, start: date, end: date, exercise: str = "") -> list[dict]:
+    """Logged sessions, oldest first, each next to what the approved plan prescribed for it."""
+    planned = planned_by_week(db)
     q = db.query(ExerciseHistory).filter(ExerciseHistory.workout_date >= start, ExerciseHistory.workout_date <= end)
     if exercise.strip():
         q = q.filter(ExerciseHistory.exercise_name.ilike(f"%{exercise.strip()}%"))
@@ -135,7 +153,7 @@ def workout_history(db: Session, start: date, end: date, exercise: str = "") -> 
             "date": r.workout_date.isoformat(),
             "week": r.week_number or None,
             "exercise": r.exercise_name,
-            "done": ", ".join(f"{s.get('reps') or 0}x{s.get('load_lbs') or 0}" for s in r.sets_data),
+            "done": done_text(r.sets_data),
             "planned": planned.get((r.week_number, r.exercise_template_id)),
             **({"lighter_day": True} if r.eased else {}),
         }
@@ -151,9 +169,38 @@ def lifting_days(plan_json: dict) -> list[dict]:
 # Hevy sync                                                            #
 # ------------------------------------------------------------------ #
 
-def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int = 5) -> int:
-    """Pull recent completed workouts from Hevy and upsert into ExerciseHistory."""
-    cutoff = date.today() - timedelta(weeks=weeks_back)
+def hevy_sets(exercise: dict) -> list[dict]:
+    """A Hevy workout exercise's sets as stored: every set, with its Hevy type and RPE.
+    RPE stays None when it wasn't logged — never guessed. Hevy marks every set completed."""
+    return [
+        {
+            "reps": s.get("reps") or 0,
+            "load_lbs": round(((s.get("weight_kg") or 0) * 2.2046) / 5) * 5,
+            "completed": True,
+            "set_type": s.get("type") or "normal",
+            "rpe": s.get("rpe"),
+        }
+        for s in exercise.get("sets", [])
+    ]
+
+
+def needs_backfill(db: Session) -> bool:
+    """History synced before set types and RPE were stored."""
+    return any(r.sets_data and "set_type" not in r.sets_data[0] for r in db.query(ExerciseHistory))
+
+
+def _mark_backfilled(db: Session) -> None:
+    """Rows Hevy no longer returns can't be refreshed. They were synced as normal sets only, with no RPE."""
+    for r in db.query(ExerciseHistory):
+        if r.sets_data and "set_type" not in r.sets_data[0]:
+            r.sets_data = [{**st, "set_type": "normal", "rpe": None} for st in r.sets_data]
+            flag_modified(r, "sets_data")
+
+
+def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int | None = SYNC_WEEKS) -> int:
+    """Pull completed workouts from Hevy and upsert into ExerciseHistory. weeks_back=None syncs
+    the whole account, which also refreshes rows stored before set types and RPE were kept."""
+    cutoff = date.today() - timedelta(weeks=weeks_back) if weeks_back is not None else date.min
 
     plans = db.query(WeeklyPlan).filter(WeeklyPlan.status == "approved").order_by(
         WeeklyPlan.start_date, WeeklyPlan.week_number,
@@ -178,7 +225,8 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int = 5) -> 
     page = 1
     done = False
     while not done:
-        batch = hevy.get_workouts(page=page, page_size=10).get("workouts", [])
+        data = hevy.get_workouts(page=page, page_size=10)
+        batch = data.get("workouts", [])
         if not batch:
             break
         for workout in batch:
@@ -198,15 +246,8 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int = 5) -> 
                 slot = template_slot_map.get(tid)
                 if not slot or slot == "running":
                     continue
-                sets_data = [
-                    {
-                        "reps": s.get("reps") or 0,
-                        "load_lbs": round(((s.get("weight_kg") or 0) * 2.2046) / 5) * 5,
-                        "completed": True,
-                    }
-                    for s in ex.get("sets", [])
-                    if s.get("type") == "normal"
-                ]
+                sets_data = hevy_sets(ex)
+                notes = (ex.get("notes") or "").strip() or None
                 existing = db.query(ExerciseHistory).filter(
                     ExerciseHistory.exercise_template_id == tid,
                     ExerciseHistory.hevy_workout_id == workout.get("id"),
@@ -215,6 +256,7 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int = 5) -> 
                     existing.week_number = wn
                     existing.workout_date = workout_date
                     existing.eased = eased
+                    existing.notes = notes
                     existing.sets_data = sets_data
                     flag_modified(existing, "sets_data")
                 else:
@@ -227,10 +269,16 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int = 5) -> 
                         sets_data=sets_data,
                         hevy_workout_id=workout.get("id"),
                         eased=eased,
+                        notes=notes,
                     ))
                     synced += 1
+        # Hevy errors on a page past the last one.
+        if page >= data.get("page_count", page + 1):
+            break
         page += 1
 
+    if weeks_back is None:
+        _mark_backfilled(db)
     db.commit()
     return synced
 
@@ -273,7 +321,7 @@ def prepare_week(
         apply_profile(db, profile)
         db.flush()
 
-    sync_recent_workouts(db, hevy)
+    sync_recent_workouts(db, hevy, weeks_back=None if needs_backfill(db) else SYNC_WEEKS)
 
     # One draft per week: regenerating replaces the previous draft rather than piling up.
     for stale in db.query(WeeklyPlan).filter(
@@ -321,6 +369,64 @@ def selection_menu(db: Session, plan: WeeklyPlan) -> dict:
             ],
         })
     return {"days": days, "last_week_picks": previous_picks(db)}
+
+
+def rep_ranges(goal: str) -> dict:
+    scheme = get_scheme(goal)
+    return {"goal": goal, "reps": [scheme.rep_min, scheme.rep_max], "max_sets": scheme.max_sets}
+
+
+def exercise_evidence(db: Session, plan: WeeklyPlan) -> dict[str, dict]:
+    """{template_id: evidence} for every enabled option on this plan's lifting days that was trained in
+    the last EVIDENCE_WEEKS: sessions newest first (planned vs done, RPE, session e1RM), current e1RM
+    with confidence and trend, the user's notes, and the engine's suggestion, which is a reference only.
+    Options missing from it have no history in that window."""
+    pool = enabled_pool(db)
+    slots = {s.key for day in lifting_days(plan.plan_json) for s in DAY_TYPE_SLOTS[day["type"]]}
+    names = {o["template_id"]: o["name"] for slot in slots for o in pool.get(slot, [])}
+    equipment = {t.template_id: t.equipment for t in db.query(ExerciseTemplate)}
+    since = plan.start_date - timedelta(weeks=EVIDENCE_WEEKS)
+    rows: dict[str, list[ExerciseHistory]] = defaultdict(list)
+    for r in (
+        db.query(ExerciseHistory)
+        .filter(ExerciseHistory.exercise_template_id.in_(list(names)), ExerciseHistory.workout_date >= since)
+        .order_by(desc(ExerciseHistory.workout_date), desc(ExerciseHistory.id))
+    ):
+        rows[r.exercise_template_id].append(r)
+    planned = planned_by_week(db)
+    engine, _, _, _ = build_eval_map(history_for(db, plan.week_number), plan.goal, prescriptions_for(db))
+
+    out: dict[str, dict] = {}
+    for tid, history in rows.items():
+        sessions, estimates = [], []
+        for r in history:
+            est = session_e1rm(r.sets_data, equipment.get(tid))
+            estimates.append(est)
+            sessions.append({
+                "date": r.workout_date.isoformat(),
+                "done": done_text(r.sets_data),
+                **({"planned": planned[(r.week_number, tid)]} if (r.week_number, tid) in planned else {}),
+                **({"e1rm": est.value} if est else {}),
+                **({"e1rm_low_confidence": True} if est and est.low_confidence else {}),
+                **({"lighter_day": True} if r.eased else {}),
+                **({"note": r.notes[:NOTE_CHARS]} if r.notes else {}),
+            })
+        current = current_e1rm(estimates)
+        entry: dict = {"name": names[tid], "sessions": sessions}
+        if current:
+            entry["e1rm"] = {
+                "current": current.value, "confidence": "low" if current.low_confidence else "normal",
+                "trend": current.trend, "sessions_used": current.sessions_used,
+            }
+        else:
+            entry["e1rm"] = {"current": None, "why": "bodyweight" if equipment.get(tid) == "none" else "no load logged"}
+        if (d := engine.get(tid)) is not None:
+            entry["engine_suggestion"] = {
+                "reference_only": True, "sets": d.new_sets, "reps": d.new_reps, "load_lbs": d.new_load_lbs,
+                "action": d.action, "reason": d.reason,
+            }
+        out[tid] = entry
+    return out
 
 
 # ------------------------------------------------------------------ #

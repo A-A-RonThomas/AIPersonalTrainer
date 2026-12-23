@@ -27,10 +27,11 @@ Weekly flow (when the user asks to plan/generate next week):
 1. Ask for this week's notes if they didn't give any (optional — "none" is fine) and, if the server
    says profiles exist, which exercise profile to use. Then call prepare_week.
    Weeks run Sunday to Saturday. Check the start_date it returns is the week the user meant.
-   prepare_week also returns logged_last_14_days: what the user actually lifted, next to what was
-   planned. The engine already builds from the weight actually lifted, so you never adjust for it
-   yourself; use it to explain the week and as evidence in the review. For older or other history,
-   call get_workout_history.
+   prepare_week also returns exercise_evidence: for each option trained in the last 8 weeks, what
+   the user actually lifted next to what was planned, with RPE and estimated 1RM (e1RM). The engine
+   already builds from the weight actually lifted, so you never adjust for it yourself; use it to
+   explain the week and as evidence in the review. Say when an e1RM is low confidence (no RPE
+   logged, or over 10 reps). For older or other history, call get_workout_history.
 2. From its slot menus, pick one exercise per slot for every lifting day and call choose_exercises.
    - Anchor slots (anchor=true) keep last week's exercise unless a note flags pain there.
    - Non-anchor slots: rotate away from last_week_picks when there's another option.

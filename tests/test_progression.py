@@ -73,8 +73,47 @@ def test_going_heavier_never_reads_as_a_goal_switch(done):
 
 
 @pytest.mark.parametrize("planned", [None, (5, 200)])
-def test_switching_to_a_higher_rep_goal_cuts_load_once(planned):
-    assert decide(session([(5, 200)] * 5), planned=planned, planned_goal="strength") == ("transition", 5, 6, 140)
+def test_switching_to_a_higher_rep_goal_reprices_from_e1rm(planned):
+    """5 x 200 (no RPE, so read as to failure) is an e1RM of 233; 6 reps at RPE 8 is 184 → 180.
+    The old fixed 30% cut made it 140. Sets come into hypertrophy's range."""
+    assert decide(session([(5, 200)] * 5), planned=planned, planned_goal="strength") == ("transition", 3, 6, 180)
+
+
+@pytest.mark.parametrize("done, expected", [
+    ([(7, 185), (7, 185), (6, 185)], ("transition", 3, 4, 190)),     # plan 47's bench, a held lift
+    ([(11, 135), (11, 135), (10, 135)], ("transition", 3, 4, 150)),  # plan 47's row, a held lift
+    ([(11, 150)] * 3, ("transition", 3, 4, 170)),                    # clean 3x11 is not "hit the 6-rep cap"
+])
+def test_switching_to_a_lower_rep_goal_reprices_held_and_clean_lifts_alike(done, expected):
+    planned = (done[0][0], done[0][1])
+    assert decide(session(done), goal="strength", planned=planned, planned_goal="hypertrophy") == expected
+
+
+@pytest.mark.parametrize("old, new", [(a, b) for a in ("endurance", "strength", "hypertrophy")
+                                      for b in ("endurance", "strength", "hypertrophy") if a != b])
+@pytest.mark.parametrize("missed", [False, True])
+def test_changing_the_goal_never_leaves_reps_outside_the_new_range(old, new, missed):
+    from app.engine.progression import get_scheme
+    for reps in range(get_scheme(old).rep_min, get_scheme(old).rep_max + 1):
+        done = [(reps, 100)] * 2 + [(reps - 1 if missed else reps, 100)]
+        _, sets, new_reps, load = decide(session(done), goal=new, planned=(reps, 100), planned_goal=old)
+        scheme = get_scheme(new)
+        assert scheme.rep_min <= new_reps <= scheme.rep_max and 1 <= sets <= scheme.max_sets
+        if new == "endurance":
+            assert load <= 100
+
+
+def test_endurance_transition_never_adds_weight():
+    """10 x 100 is an e1RM of 133; 12 reps at RPE 8 would be 95, so it drops — but never rises."""
+    assert decide(session([(8, 100)] * 3), goal="endurance", planned=(8, 100), planned_goal="hypertrophy")[3] <= 100
+
+
+def test_warm_up_sets_are_ignored():
+    warm = [{"reps": 10, "load_lbs": 95, "completed": True, "set_type": "warmup", "rpe": None}]
+    work = [{"reps": 8, "load_lbs": 205, "completed": True, "set_type": "normal", "rpe": 8}] * 3
+    s = session([])
+    s.sets_data = warm + work
+    assert decide(s, planned=(8, 205)) == ("progress_reps", 3, 9, 205)
 
 
 @pytest.mark.parametrize("sets, action, choices", [
