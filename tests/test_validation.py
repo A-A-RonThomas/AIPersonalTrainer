@@ -153,8 +153,10 @@ def strength_draft(db, hevy, set_today):
 
 
 def _pick(db, plan):
+    """Every slot's "-1" exercise, so incline bench is the chest pick. Not menu order: menus sort by
+    name, and Postgres and SQLite sort "Incline..." and "chest_compound 2" differently."""
     menu = planning.selection_menu(db, plan)
-    planning.set_picks(db, plan, {d["day_of_week"]: {s["slot"]: s["options"][0]["template_id"] for s in d["slots"]} for d in menu["days"]})
+    planning.set_picks(db, plan, {d["day_of_week"]: {s["slot"]: f"{s['slot']}-1" for s in d["slots"]} for d in menu["days"]})
     return plan
 
 
