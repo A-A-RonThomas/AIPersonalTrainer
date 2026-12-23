@@ -106,7 +106,7 @@ EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint
 def prepare_week(notes: str = "", profile: str = "", start_date: str = "") -> str:
     """Start planning a week (Sunday to Saturday): syncs completed workouts from Hevy, runs the deterministic
     evaluation, and creates a fresh draft (replacing any existing draft for that week).
-    Returns plan_id, the goal and its rep ranges, per-day slot menus of enabled exercises to pick from,
+    Returns plan_id, the goal and the limits every prescription must pass, per-day slot menus of enabled exercises to pick from,
     and exercise_evidence: for each option trained in the last 8 weeks, its sessions (planned vs done,
     RPE, e1RM), current e1RM with confidence and trend, notes, and the engine's reference suggestion.
 
@@ -131,7 +131,7 @@ def prepare_week(notes: str = "", profile: str = "", start_date: str = "") -> st
             "profile": plan.plan_json["_generation"]["profile"],
             "notes": notes or None,
             "recovery": health.recovery_for_plan(plan.plan_json["_generation"]["profile"]),
-            "rep_ranges": planning.rep_ranges(state.goal),
+            "limits": planning.limits().summary(state.goal),
             "exercise_evidence": planning.exercise_evidence(db, plan),
             **planning.selection_menu(db, plan),
             "next": "Call choose_exercises with picks = {day_of_week: {slot: template_id}} for every lifting day.",
@@ -165,6 +165,7 @@ def finalize_week(
     plan_id: int,
     prescriptions: list[PrescriptionIn] | None = None,
     trainer_notes: str | None = None,
+    pain_flags: list[str] | None = None,
 ) -> CallToolResult:
     """Submit the week's prescriptions and render the week for the user to approve.
 
@@ -173,10 +174,14 @@ def finalize_week(
       exercise. The whole week is checked at once: if anything fails, nothing is saved and every
       error comes back as {day, slot, rule, submitted, allowed, message}. Fix them all and resubmit.
     trainer_notes: 3-5 sentence trainer-voice summary of the week's changes.
+    pain_flags: template_ids or slots with an active pain note; no load or implied e1RM increase is
+      allowed on them. Replaces earlier flags. Flags the server finds in the notes always apply.
+    Each exercise's limits (rep and set range, max RPE, max implied e1RM, load step) are in
+    choose_exercises / get_coaching_menu.
     You cannot approve the week or push it to Hevy; only the user's click on the card does."""
     with _db() as db:
         entries = [e.model_dump() if isinstance(e, PrescriptionIn) else e for e in prescriptions or []]
-        plan = planning.set_prescriptions(db, planning.get_plan(db, plan_id), entries, trainer_notes)
+        plan = planning.set_prescriptions(db, planning.get_plan(db, plan_id), entries, trainer_notes, pain_flags)
         return _week_result(db, plan, "Week rendered. The user approves it with the Approve button on the card.")
 
 

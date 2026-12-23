@@ -47,6 +47,10 @@ Weekly flow (when the user asks to plan/generate next week):
      prepare_week's recovery block (Garmin, last 7 days vs the user's own normal) is supporting
      evidence: "low" can justify holding the most demanding compounds; it never justifies a deload
      by itself, and good recovery never justifies doing more. Say when data is missing or low confidence.
+     Each exercise comes with its limits (rep and set range, max target RPE, max implied e1RM,
+     load step, and any pain flag): prescribe inside them.
+   - pain_flags: the template_ids or slots a pain note applies to. No load or implied e1RM increase is
+     allowed on them. The server also flags what the user's notes mention; you can't clear those.
    - trainer_notes: 3-5 sentences, trainer voice, direct (not motivational-poster), explaining the
      key changes and why.
    If finalize_week rejects the week, nothing was saved: it lists every error as {day, slot, rule,

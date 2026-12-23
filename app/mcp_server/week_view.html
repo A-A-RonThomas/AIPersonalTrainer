@@ -45,6 +45,7 @@
   .rpe { color: var(--muted); font-size: 11px; }
   .why { grid-column: 1 / -1; color: var(--muted); font-size: 11px; line-height: 1.35; margin-top: 2px; }
   .flag { color: var(--accent); font-weight: 600; }
+  .flag.pain { color: var(--down); }
   .arrow { text-align: center; }
   .up { color: var(--up); } .down { color: var(--down); } .hold { color: var(--muted); } .cold { color: var(--accent); }
   .actions { margin-top: 10px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -133,7 +134,8 @@
     const load = e.load_lbs ? "" : ` <span class="tbd">bodyweight</span>`;
     const rpe = e.target_rpe != null ? ` <span class="rpe">RPE ${esc(e.target_rpe)}</span>` : "";
     const engine = e.engine ? `<div class="was">engine: ${esc(rx(e.engine))}</div>` : "";
-    const flag = e.no_history ? `<span class="flag">no history</span> ` : "";
+    const flag = (e.no_history ? `<span class="flag">no history</span> ` : "")
+      + (e.pain ? `<span class="flag pain" title="${esc(e.pain)}">pain flagged</span> ` : "");
     const why = e.reason ? `<div class="why">${flag}${esc(e.reason)}</div>` : (flag ? `<div class="why">${flag}</div>` : "");
     let was = "";
     if (hasLast && e.last_week) {

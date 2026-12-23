@@ -82,7 +82,7 @@ def test_a_week_from_plan_to_approval(db, hevy, set_today, monkeypatch):
             return result
 
         menu = json.loads(text(await call("prepare_week")))
-        assert menu["rep_ranges"]["reps"] == [6, 12] and menu["exercise_evidence"] == {}
+        assert menu["limits"]["reps"]["compound"] == [6, 12] and menu["exercise_evidence"] == {}
         picks = {d["day_of_week"]: {s["slot"]: s["options"][0]["template_id"] for s in d["slots"]} for d in menu["days"]}
         chosen = json.loads(text(await call("choose_exercises", plan_id=menu["plan_id"], picks=picks)))
         week = [dict(day=i["day"], slot=i["slot"], template_id=i["template_id"], sets=3, reps=8, load_lbs=50,

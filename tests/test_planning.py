@@ -115,11 +115,12 @@ def test_claudes_prescription_becomes_the_sets_and_the_engine_stays_a_reference(
                            sets_data=[{"reps": 8, "load_lbs": 150, "completed": True}] * 3))
     db.commit()
     planning.set_picks(db, draft, first_options(db, draft))
-    week = full_week(db, draft, sunday={"chest_compound": dict(sets=4, reps=6, load_lbs=160, target_rpe=8.5, reason="150 x 8 clean")})
+    week = full_week(db, draft, reason="compared to chest_compound 1",
+                     sunday={"chest_compound": dict(sets=4, reps=6, load_lbs=155, target_rpe=8.5, reason="150 x 8 clean")})
     planning.set_prescriptions(db, draft, week, None)
 
     bench = exercise(draft, "sunday", "chest_compound")
-    assert [(st["reps"], st["load_lbs"], st["rpe_target"]) for st in bench["sets"]] == [(6, 160, 8.5)] * 4
+    assert [(st["reps"], st["load_lbs"], st["rpe_target"]) for st in bench["sets"]] == [(6, 155, 8.5)] * 4
     assert bench["_engine"]["sets"] == 3 and bench["_engine"]["reps"] == 9 and bench["_engine"]["load_lbs"] == 150
     row = next(e for d in planning.plan_view(db, draft)["days"] for e in d["exercises"] if e["slot"] == "chest_compound")
     assert row["reason"] == "150 x 8 clean" and row["engine"] == {"sets": 3, "reps": 9, "load_lbs": 150}

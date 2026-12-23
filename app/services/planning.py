@@ -24,11 +24,14 @@ from sqlalchemy import desc
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.config import settings
 from app.engine.e1rm import current_e1rm, session_e1rm, working_sets
 from app.engine.evaluation import Prescriptions, build_eval_map, planned_reps
-from app.engine.progression import ProgressionDecision, get_scheme, round5
+from app.engine.limits import Limits, load_limits
+from app.engine.progression import ProgressionDecision, round5
 from app.engine.skeleton import ANCHOR_SLOTS, DAY_TYPE_SLOTS, SUPERSET_PAIRS
 from app.engine.split import DAYS_OF_WEEK, date_of, labeled_split, week_start
+from app.engine.validation import Entry, Lift, lift_limits, scan_pain, validate_week
 from app.hevy.adapter import LIGHT_MARK, HevyClient
 from app.models import ExerciseHistory, ExerciseProfile, ExerciseTemplate, ProgramState, WeeklyPlan
 
@@ -45,6 +48,15 @@ PUSHED = ("approved", "superseded")
 # Sanity bounds on a prescription's numbers: (low, high, whole numbers only).
 PRESCRIPTION_BOUNDS = {"sets": (1, 10, True), "reps": (1, 50, True), "load_lbs": (0, 1500, False), "target_rpe": (5, 10, False)}
 REASON_CHARS = 300
+PAIN_NOTE_DAYS = 14  # a Hevy exercise note this recent still counts as a pain flag
+_limits: Limits | None = None
+
+
+def limits() -> Limits:
+    global _limits
+    if _limits is None:
+        _limits = load_limits(settings.limits_file)
+    return _limits
 
 
 class PlanningError(ValueError):
@@ -393,11 +405,6 @@ def selection_menu(db: Session, plan: WeeklyPlan) -> dict:
     return {"days": days, "last_week_picks": previous_picks(db)}
 
 
-def rep_ranges(goal: str) -> dict:
-    scheme = get_scheme(goal)
-    return {"goal": goal, "reps": [scheme.rep_min, scheme.rep_max], "max_sets": scheme.max_sets}
-
-
 def exercise_evidence(db: Session, plan: WeeklyPlan, only: set[str] | None = None) -> dict[str, dict]:
     """{template_id: evidence} for every enabled option on this plan's lifting days that was trained in
     the last EVIDENCE_WEEKS: sessions newest first (planned vs done, RPE, session e1RM), current e1RM
@@ -494,7 +501,7 @@ def legacy_prescription(ex: dict) -> dict | None:
     reason = (ex.get("_progression") or {}).get("reason") or ("starting load inferred" if ex.get("_cold_start") else "carried over")
     return {
         "sets": len(full), "reps": first.get("reps") or 0, "load_lbs": first.get("load_lbs") or 0,
-        "target_rpe": first.get("rpe_target") or 8, "reason": reason,
+        "target_rpe": first.get("rpe_target") or 8, "reason": reason, "legacy": True,
     }
 
 
@@ -638,6 +645,65 @@ def set_picks(db: Session, plan: WeeklyPlan, picks: dict[str, dict[str, str]]) -
     return plan
 
 
+def lift_context(db: Session, plan: WeeklyPlan, template_ids: set[str]) -> dict[str, Lift]:
+    """What the validator needs about each exercise: current e1RM, last top load, recent history."""
+    equipment = {t.template_id: t.equipment for t in db.query(ExerciseTemplate)}
+    names = {t.template_id: t.name for t in db.query(ExerciseTemplate)}
+    since = plan.start_date - timedelta(weeks=EVIDENCE_WEEKS)
+    rows: dict[str, list[ExerciseHistory]] = defaultdict(list)
+    for r in (
+        db.query(ExerciseHistory)
+        .filter(ExerciseHistory.workout_date >= since)
+        .order_by(desc(ExerciseHistory.workout_date), desc(ExerciseHistory.id))
+    ):
+        rows[r.exercise_template_id].append(r)
+    lifts = {}
+    for tid in set(template_ids) | set(rows):
+        history = rows.get(tid, [])
+        top = [st.get("load_lbs") or 0 for st in working_sets(history[0].sets_data)] if history else []
+        lifts[tid] = Lift(
+            name=names.get(tid, tid), equipment=equipment.get(tid),
+            current=current_e1rm([session_e1rm(r.sets_data, equipment.get(tid)) for r in history]),
+            last_top_load=max(top) if top else None,
+            trained=bool(history),
+        )
+    return lifts
+
+
+def pain_flags(db: Session, plan: WeeklyPlan, plan_json: dict) -> dict[str, str]:
+    """{template_id or slot: why} — the flags Claude set, plus any the notes raise (those can't be removed):
+    the week's notes, and each plan exercise's latest Hevy note from the last PAIN_NOTE_DAYS."""
+    exercises = {e["exercise_template_id"]: (e["name"], e["slot"]) for d in lifting_days(plan_json) for e in d["exercises"]}
+    since = plan.start_date - timedelta(days=PAIN_NOTE_DAYS)
+    latest: dict[str, str] = {}
+    for r in (
+        db.query(ExerciseHistory)
+        .filter(ExerciseHistory.exercise_template_id.in_(list(exercises)), ExerciseHistory.workout_date >= since)
+        .order_by(ExerciseHistory.workout_date, ExerciseHistory.id)
+    ):
+        latest[r.exercise_template_id] = r.notes or ""
+    flags = scan_pain((plan_json.get("_generation") or {}).get("notes", ""), latest, exercises, limits().pain_words)
+    for key in plan_json.get("_pain_flags") or []:
+        flags.setdefault(key, "flagged by Claude")
+    return flags
+
+
+def week_entries(plan_json: dict) -> list[Entry]:
+    return [
+        Entry(d["day_of_week"], e["slot"], e["exercise_template_id"], rx, legacy=bool(rx.get("legacy")))
+        for d in lifting_days(plan_json) for e in d["exercises"] if (rx := prescription_of(e))
+    ]
+
+
+def check_week(db: Session, plan: WeeklyPlan, plan_json: dict) -> list[dict]:
+    entries = week_entries(plan_json)
+    lifts = lift_context(db, plan, {e.template_id for e in entries})
+    # Weekly volume is only knowable once every exercise has a prescription.
+    complete = len(entries) == sum(len(d["exercises"]) for d in lifting_days(plan_json))
+    return validate_week(plan_json["goal"], entries, lifts, set(pain_flags(db, plan, plan_json)), limits(),
+                         check_volume=complete)
+
+
 def trained_recently(db: Session, plan: WeeklyPlan) -> set[str]:
     """Template ids with a session in the evidence window. Anything else has no usable history."""
     since = plan.start_date - timedelta(weeks=EVIDENCE_WEEKS)
@@ -649,6 +715,9 @@ def prescription_menu(db: Session, plan: WeeklyPlan, evidence: bool = False) -> 
     reference suggestion, and whether it has usable history. evidence=True adds exercise_evidence
     for the plan's exercises."""
     recent = trained_recently(db, plan)
+    tids = {e["exercise_template_id"] for d in lifting_days(plan.plan_json) for e in d["exercises"]}
+    lifts = lift_context(db, plan, tids)
+    pain = pain_flags(db, plan, plan.plan_json)
     items = []
     for day in lifting_days(plan.plan_json):
         for ex in day["exercises"]:
@@ -656,12 +725,16 @@ def prescription_menu(db: Session, plan: WeeklyPlan, evidence: bool = False) -> 
             item = {"day": day["day_of_week"], "slot": ex["slot"], "template_id": tid, "name": ex["name"]}
             if tid not in recent:
                 item["no_history"] = True
+            flagged = pain.get(tid) or pain.get(ex["slot"])
+            if flagged:
+                item["pain_flag"] = flagged
+            item["limits"] = lift_limits(plan.goal, ex["slot"], lifts[tid], bool(flagged), limits())
             if ex.get("_engine"):
                 item["engine_suggestion"] = {"reference_only": True, **ex["_engine"]}
             rx = prescription_of(ex)
             item.update({"current": rx} if rx else {"needs_prescription": True})
             items.append(item)
-    out = {"goal": plan.goal, "rep_ranges": rep_ranges(plan.goal), "exercises": items}
+    out = {"goal": plan.goal, "limits": limits().summary(plan.goal), "pain_flags": pain, "exercises": items}
     if evidence:
         out["exercise_evidence"] = exercise_evidence(db, plan, {i["template_id"] for i in items})
     return out
@@ -703,9 +776,14 @@ def _parse_prescription(entry: dict, day: str, slot: str) -> tuple[dict, list[di
     return rx, errors
 
 
-def set_prescriptions(db: Session, plan: WeeklyPlan, entries: list[dict] | None, trainer_notes: str | None) -> WeeklyPlan:
+def set_prescriptions(
+    db: Session, plan: WeeklyPlan, entries: list[dict] | None, trainer_notes: str | None,
+    pain: list[str] | None = None,
+) -> WeeklyPlan:
     """Merge Claude's prescriptions into the plan, then check the whole week: every exercise must end up
-    with exactly one valid prescription. Any error rejects the call with all of them, and nothing is saved."""
+    with exactly one prescription that passes every limit. Any error rejects the call with all of them,
+    and nothing is saved. pain: template_ids or slots to flag for pain (replaces earlier flags; flags
+    raised by the notes always apply)."""
     _editable(plan)
     plan_json = _copy(plan)
     if plan_json.get("_generation", {}).get("stage") == "select":
@@ -736,6 +814,20 @@ def set_prescriptions(db: Session, plan: WeeklyPlan, entries: list[dict] | None,
     for (day, slot), ex in planned.items():
         if (day, slot) not in staged and not prescription_of(ex):
             errors.append(_error(day, slot, "missing", None, "one entry", f"{day} {slot} ({ex['name']}) needs a prescription."))
+    if pain is not None:
+        known = {key for d, s in planned for key in (s, planned[(d, s)]["exercise_template_id"])}
+        for key in pain:
+            if key not in known:
+                errors.append(_error("week", key, "unknown_pain_flag", key, sorted(known), f"{key!r} is not a slot or exercise on this plan."))
+        plan_json["_pain_flags"] = sorted(set(pain))
+
+    # The limits apply to the week as it would be saved: valid new entries over the ones kept.
+    candidate = _copy(plan)
+    candidate["_pain_flags"] = plan_json.get("_pain_flags", [])
+    cand = {(d["day_of_week"], e["slot"]): e for d in lifting_days(candidate) for e in d["exercises"]}
+    for key, rx in staged.items():
+        cand[key]["_prescription"] = rx  # None where the entry itself failed: left out of the limit checks
+    errors.extend(check_week(db, plan, candidate))
     if errors:
         raise PrescriptionError(errors)
 
@@ -796,6 +888,19 @@ def move_workout(db: Session, plan: WeeklyPlan, from_day: str, to_day: str) -> W
 # Approve / push                                                       #
 # ------------------------------------------------------------------ #
 
+def _check_before_push(db: Session, plan: WeeklyPlan, plan_json: dict) -> None:
+    """History or limits may have changed since the card was drawn; the week must still pass."""
+    goal = get_state(db).goal
+    if plan_json["goal"] != goal:
+        raise PlanningError(f"The goal changed to {goal} after this week was planned for {plan_json['goal']}. Plan the week again.")
+    errors = check_week(db, plan, plan_json)
+    if errors:
+        raise PlanningError(
+            "This week no longer passes its checks, so nothing was pushed. Ask Claude to fix it:\n"
+            + "\n".join(f"- {e['day']} {e['slot']}: {e['message']}" for e in errors)
+        )
+
+
 def _validate_pushable(plan_json: dict) -> None:
     empty = [f"{d['day_of_week']} ({d['type']})" for d in lifting_days(plan_json) if not d.get("exercises")]
     if empty:
@@ -837,6 +942,7 @@ def approve_and_push(db: Session, hevy: HevyClient, plan: WeeklyPlan, revision: 
     _editable(plan)
     plan_json = _copy(plan)
     _validate_pushable(plan_json)
+    _check_before_push(db, plan, plan_json)
 
     if plan.status == "approved":
         if not plan_json.get("_unpushed_changes"):
@@ -984,6 +1090,7 @@ def plan_view(db: Session, plan: WeeklyPlan) -> dict:
 
     start = date.fromisoformat(plan.plan_json["start_date"])
     recent = trained_recently(db, plan)
+    pain = pain_flags(db, plan, plan.plan_json)
     days = []
     for d in sorted(plan.plan_json["days"], key=lambda d: date_of(start, d["day_of_week"])):
         day_date = date_of(start, d["day_of_week"])
@@ -1002,6 +1109,7 @@ def plan_view(db: Session, plan: WeeklyPlan) -> dict:
                 "reason": rx["reason"] if rx else None,
                 "engine": {k: engine[k] for k in ("sets", "reps", "load_lbs")} if differs else None,
                 "no_history": ex["exercise_template_id"] not in recent,
+                "pain": pain.get(ex["exercise_template_id"]) or pain.get(ex["slot"]),
                 "last_week": last,
             })
         days.append({
@@ -1042,7 +1150,7 @@ def plan_text(view: dict) -> str:
                 lines.append(f"  - [{e['slot']}] {e['name']}: NEEDS A PRESCRIPTION")
                 continue
             engine = f" (engine: {e['engine']['sets']}x{e['engine']['reps']} @ {e['engine']['load_lbs']})" if e["engine"] else ""
-            flag = " [no history]" if e["no_history"] else ""
+            flag = (" [no history]" if e["no_history"] else "") + (" [pain flagged]" if e["pain"] else "")
             lines.append(f"  - [{e['slot']}] {e['name']}: {e['sets']}x{e['reps']} @ {e['load_lbs']} lbs, RPE {e['target_rpe']:g}"
                          f"{engine}{flag} — {e['reason']}")
     return "\n".join(lines)

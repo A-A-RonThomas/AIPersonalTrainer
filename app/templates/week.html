@@ -43,7 +43,7 @@
           <td>
             <div class="exercise-name">{{ ex.name }}</div>
             <div class="slot-label">{{ ex.slot }}</div>
-            {% if ex.reason %}<div class="slot-label">{% if ex.no_history %}<strong>no history</strong> · {% endif %}{{ ex.reason }}</div>{% endif %}
+            {% if ex.reason %}<div class="slot-label">{% if ex.no_history %}<strong>no history</strong> · {% endif %}{% if ex.pain %}<strong style="color:#c55">pain flagged</strong> · {% endif %}{{ ex.reason }}</div>{% endif %}
           </td>
           <td>
             {% if ex.action == "needs_prescription" %}<span style="color:#c55">needs a prescription</span>{% else %}{{ ex.sets }} × {{ ex.reps }}{% if ex.target_rpe is not none %} · RPE {{ ex.target_rpe }}{% endif %}{% endif %}
