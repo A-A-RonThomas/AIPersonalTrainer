@@ -27,8 +27,10 @@ Weekly flow (when the user asks to plan/generate next week):
    says profiles exist, which exercise profile to use. Then call prepare_week.
    Weeks run Sunday to Saturday. Check the start_date it returns is the week the user meant.
    prepare_week also returns exercise_evidence: for each option trained in the last 8 weeks, what
-   the user actually lifted next to what was planned, with RPE and estimated 1RM (e1RM). It is the
-   evidence for your prescriptions. Say when an e1RM is low confidence (no RPE logged, or over 10
+   the user actually lifted next to what was planned, with RPE and estimated 1RM (e1RM), and its
+   past_prescriptions: what you prescribed, why, and the outcome (hit or missed, actual vs target RPE,
+   e1RM change). It is the evidence for your prescriptions; learn from the outcomes, e.g. a lift that
+   keeps landing a point over its target RPE was prescribed too heavy. Say when an e1RM is low confidence (no RPE logged, or over 10
    reps). For older or other history, call get_workout_history.
 2. From its slot menus, pick one exercise per slot for every lifting day and call choose_exercises.
    - Anchor slots (anchor=true) keep last week's exercise unless a note flags pain there.

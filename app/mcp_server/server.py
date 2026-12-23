@@ -108,7 +108,8 @@ def prepare_week(notes: str = "", profile: str = "", start_date: str = "") -> st
     evaluation, and creates a fresh draft (replacing any existing draft for that week).
     Returns plan_id, the goal and the limits every prescription must pass, per-day slot menus of enabled exercises to pick from,
     and exercise_evidence: for each option trained in the last 8 weeks, its sessions (planned vs done,
-    RPE, e1RM), current e1RM with confidence and trend, notes, and the engine's reference suggestion.
+    RPE, e1RM), current e1RM with confidence and trend, notes, past prescriptions with their outcomes,
+    and the engine's reference suggestion.
 
     notes: the user's freeform notes for the week (pain, boredom, fatigue, schedule) — optional.
     profile: exercise profile name; required when profiles exist (the error lists them).

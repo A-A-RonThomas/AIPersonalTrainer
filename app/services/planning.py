@@ -14,10 +14,11 @@ as a reference. Nothing reaches Hevy until the user approves the card.
 """
 
 import json
-
 import re
+import uuid
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from statistics import mean
 
 import httpx
 from sqlalchemy import desc
@@ -33,7 +34,7 @@ from app.engine.skeleton import ANCHOR_SLOTS, DAY_TYPE_SLOTS, SUPERSET_PAIRS
 from app.engine.split import DAYS_OF_WEEK, date_of, labeled_split, week_start
 from app.engine.validation import Entry, Lift, lift_limits, scan_pain, validate_week
 from app.hevy.adapter import LIGHT_MARK, HevyClient
-from app.models import ExerciseHistory, ExerciseProfile, ExerciseTemplate, ProgramState, WeeklyPlan
+from app.models import ExerciseHistory, ExerciseProfile, ExerciseTemplate, Prescription, ProgramState, WeeklyPlan
 
 PROGRESSION_ACTIONS = {"progress_reps", "add_set", "progress_load"}
 HISTORY_WEEKS = 4
@@ -49,6 +50,8 @@ PUSHED = ("approved", "superseded")
 PRESCRIPTION_BOUNDS = {"sets": (1, 10, True), "reps": (1, 50, True), "load_lbs": (0, 1500, False), "target_rpe": (5, 10, False)}
 REASON_CHARS = 300
 PAIN_NOTE_DAYS = 14  # a Hevy exercise note this recent still counts as a pain flag
+PAST_PRESCRIPTIONS = 4  # per exercise, in prepare_week's evidence
+NOT_LOGGED_AFTER_DAYS = 2  # a prescription with no session this long after its day reads "not_logged"
 _limits: Limits | None = None
 
 
@@ -313,6 +316,8 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int | None =
 
     if weeks_back is None:
         _mark_backfilled(db)
+    db.flush()
+    link_outcomes(db)
     db.commit()
     return synced
 
@@ -361,6 +366,7 @@ def prepare_week(
     for stale in db.query(WeeklyPlan).filter(
         WeeklyPlan.week_number == state.current_week, WeeklyPlan.status == "draft",
     ):
+        db.query(Prescription).filter(Prescription.plan_id == stale.id).delete()
         db.delete(stale)
 
     split = labeled_split(state.schedule_type, state.training_days_per_week)
@@ -405,11 +411,12 @@ def selection_menu(db: Session, plan: WeeklyPlan) -> dict:
     return {"days": days, "last_week_picks": previous_picks(db)}
 
 
-def exercise_evidence(db: Session, plan: WeeklyPlan, only: set[str] | None = None) -> dict[str, dict]:
+def exercise_evidence(db: Session, plan: WeeklyPlan, only: set[str] | None = None, past: bool = True) -> dict[str, dict]:
     """{template_id: evidence} for every enabled option on this plan's lifting days that was trained in
     the last EVIDENCE_WEEKS: sessions newest first (planned vs done, RPE, session e1RM), current e1RM
     with confidence and trend, the user's notes, and the engine's suggestion, which is a reference only.
-    Options missing from it have no history in that window."""
+    past adds each exercise's recent prescriptions with their outcomes. Options missing from it have no
+    history in that window and no past prescriptions."""
     pool = enabled_pool(db)
     slots = {s.key for day in lifting_days(plan.plan_json) for s in DAY_TYPE_SLOTS[day["type"]]}
     names = {o["template_id"]: o["name"] for slot in slots for o in pool.get(slot, [])}
@@ -426,9 +433,11 @@ def exercise_evidence(db: Session, plan: WeeklyPlan, only: set[str] | None = Non
         rows[r.exercise_template_id].append(r)
     planned = planned_by_week(db)
     engine, _, _, _ = build_eval_map(history_for(db, plan.week_number), plan.goal, prescriptions_for(db))
+    prior = past_prescriptions(db, set(names), exclude_plan=plan.id) if past else {}
 
     out: dict[str, dict] = {}
-    for tid, history in rows.items():
+    for tid in sorted(set(rows) | set(prior)):
+        history = rows.get(tid, [])
         sessions, estimates = [], []
         for r in history:
             est = session_e1rm(r.sets_data, equipment.get(tid))
@@ -444,13 +453,16 @@ def exercise_evidence(db: Session, plan: WeeklyPlan, only: set[str] | None = Non
             })
         current = current_e1rm(estimates)
         entry: dict = {"name": names[tid], "sessions": sessions}
+        if tid in prior:
+            entry["past_prescriptions"] = prior[tid]
         if current:
             entry["e1rm"] = {
                 "current": current.value, "confidence": "low" if current.low_confidence else "normal",
                 "trend": current.trend, "sessions_used": current.sessions_used,
             }
         else:
-            entry["e1rm"] = {"current": None, "why": "bodyweight" if equipment.get(tid) == "none" else "no load logged"}
+            entry["e1rm"] = {"current": None, "why": "bodyweight" if equipment.get(tid) == "none"
+                             else "no load logged" if history else "no sessions in the last 8 weeks"}
         if (d := engine.get(tid)) is not None:
             entry["engine_suggestion"] = {
                 "reference_only": True, "sets": d.new_sets, "reps": d.new_reps, "load_lbs": d.new_load_lbs,
@@ -458,6 +470,131 @@ def exercise_evidence(db: Session, plan: WeeklyPlan, only: set[str] | None = Non
             }
         out[tid] = entry
     return out
+
+
+# ------------------------------------------------------------------ #
+# Prescription records and outcomes                                    #
+# ------------------------------------------------------------------ #
+
+def _rx_text(sets: int, reps: int, load: float, rpe: float | None = None) -> str:
+    return f"{sets}x{reps} @ {load:g}" + (f", RPE {rpe:g}" if rpe is not None else "")
+
+
+def past_prescriptions(db: Session, template_ids: set[str], exclude_plan: int | None = None) -> dict[str, list[dict]]:
+    """{template_id: [newest first]} from pushed plans: what was prescribed, why, and what happened."""
+    out: dict[str, list[dict]] = defaultdict(list)
+    pairs = (
+        db.query(Prescription, WeeklyPlan)
+        .join(WeeklyPlan, WeeklyPlan.id == Prescription.plan_id)
+        .filter(WeeklyPlan.status.in_(PUSHED), Prescription.exercise_template_id.in_(list(template_ids)))
+        .all()
+    )
+    pairs.sort(key=lambda pair: (date_of(pair[1].start_date, pair[0].day_of_week), pair[0].id), reverse=True)
+    for rx, plan in pairs:
+        if plan.id == exclude_plan or len(out[rx.exercise_template_id]) >= PAST_PRESCRIPTIONS:
+            continue
+        engine = rx.engine_suggestion
+        differs = engine and (engine["sets"], engine["reps"], engine["load_lbs"]) != (rx.sets, rx.reps, rx.load_lbs)
+        out[rx.exercise_template_id].append({
+            "planned_for": date_of(plan.start_date, rx.day_of_week).isoformat(),
+            "prescribed": _rx_text(rx.sets, rx.reps, rx.load_lbs, rx.target_rpe),
+            "reason": rx.reason,
+            **({"engine": _rx_text(engine["sets"], engine["reps"], engine["load_lbs"])} if differs else {}),
+            "outcome": rx.outcome or {"status": "not logged yet"},
+            **({"superseded_plan": True} if plan.status == "superseded" else {}),
+        })
+    return dict(out)
+
+
+def record_prescriptions(db: Session, plan: WeeklyPlan) -> None:
+    """Keep the prescriptions table in step with the plan. A new prescription is stored with the
+    evidence as it stands now and the engine's suggestion; one that only moved days keeps its record;
+    one no longer on the plan (swapped out or replaced) is dropped."""
+    live: dict[str, tuple[str, dict, dict]] = {}
+    for d in lifting_days(plan.plan_json):
+        for e in d["exercises"]:
+            rx = e.get("_prescription")
+            if rx and rx.get("id"):
+                live[rx["id"]] = (d["day_of_week"], e, rx)
+    rows = {r.rx_id: r for r in db.query(Prescription).filter(Prescription.plan_id == plan.id)}
+    for rid, row in rows.items():
+        if rid not in live:
+            db.delete(row)
+    new = {rid: v for rid, v in live.items() if rid not in rows}
+    evidence = exercise_evidence(db, plan, {e["exercise_template_id"] for _, e, _ in new.values()}, past=False) if new else {}
+    for rid, (day, e, rx) in live.items():
+        if rid in rows:
+            rows[rid].day_of_week = day
+            continue
+        tid = e["exercise_template_id"]
+        db.add(Prescription(
+            rx_id=rid, plan_id=plan.id, day_of_week=day, slot=e["slot"], exercise_template_id=tid, exercise_name=e["name"],
+            sets=rx["sets"], reps=rx["reps"], load_lbs=rx["load_lbs"], target_rpe=rx["target_rpe"], reason=rx["reason"],
+            evidence=evidence.get(tid) or {"no_history": True}, engine_suggestion=e.get("_engine"),
+        ))
+
+
+def outcome_of(rx: Prescription, h: ExerciseHistory, equipment: str | None) -> dict:
+    """What happened against a prescription: reps hit or missed, actual vs target RPE, and the e1RM
+    change from the one it was prescribed against."""
+    work = working_sets(h.sets_data)
+    top = max((st.get("load_lbs") or 0 for st in work), default=0)
+    at_load = [st for st in work if round5(st.get("load_lbs") or 0) == round5(rx.load_lbs)]
+    rpes = [st["rpe"] for st in work if st.get("rpe") is not None]
+    est = session_e1rm(h.sets_data, equipment)
+    before = ((rx.evidence or {}).get("e1rm") or {}).get("current")
+    out: dict = {"date": h.workout_date.isoformat(), "done": done_text(h.sets_data)}
+    if h.eased:
+        out["status"] = "lighter_day"
+    elif round5(top) != round5(rx.load_lbs):
+        out["status"] = "different_load"
+    else:
+        short = sum(1 for st in at_load if (st.get("reps") or 0) < rx.reps) + max(0, rx.sets - len(at_load))
+        out["status"] = "hit" if short == 0 else "missed"
+        if short:
+            out["sets_short"] = short
+    out["actual_rpe"] = round(mean(rpes), 1) if rpes else None
+    if rpes:
+        out["rpe_vs_target"] = round(out["actual_rpe"] - rx.target_rpe, 1)
+    if est:
+        out["session_e1rm"] = est.value
+        if before:
+            out["e1rm_change"] = round(est.value - before, 1)
+    return out
+
+
+def link_outcomes(db: Session) -> None:
+    """Match each pushed plan's prescriptions to the synced sessions done from that plan (same week
+    number, the nearest date to the planned day, each session used once) and store the outcome."""
+    equipment = {t.template_id: t.equipment for t in db.query(ExerciseTemplate)}
+    pairs = (
+        db.query(Prescription, WeeklyPlan)
+        .join(WeeklyPlan, WeeklyPlan.id == Prescription.plan_id)
+        .filter(WeeklyPlan.status.in_(PUSHED))
+        .all()
+    )
+    by_plan: dict[int, tuple[WeeklyPlan, list[Prescription]]] = {}
+    for rx, plan in pairs:
+        by_plan.setdefault(plan.id, (plan, []))[1].append(rx)
+    for plan, rxs in by_plan.values():
+        sessions: dict[str, list[ExerciseHistory]] = defaultdict(list)
+        for h in db.query(ExerciseHistory).filter(
+            ExerciseHistory.week_number == plan.week_number,
+            ExerciseHistory.exercise_template_id.in_([r.exercise_template_id for r in rxs]),
+        ):
+            sessions[h.exercise_template_id].append(h)
+        used: set[int] = set()
+        for rx in sorted(rxs, key=lambda r: (date_of(plan.start_date, r.day_of_week), r.id)):
+            planned = date_of(plan.start_date, rx.day_of_week)
+            options = [h for h in sessions[rx.exercise_template_id] if h.id not in used]
+            match = min(options, key=lambda h: (abs((h.workout_date - planned).days), h.id), default=None)
+            if match:
+                used.add(match.id)
+                rx.history_id, rx.outcome = match.id, outcome_of(rx, match, equipment.get(rx.exercise_template_id))
+            elif planned < date.today() - timedelta(days=NOT_LOGGED_AFTER_DAYS):
+                rx.history_id, rx.outcome = None, {"status": "not_logged"}
+            else:
+                rx.history_id, rx.outcome = None, None
 
 
 # ------------------------------------------------------------------ #
@@ -586,6 +723,7 @@ def _save(db: Session, plan: WeeklyPlan, plan_json: dict) -> None:
         plan_json["_unpushed_changes"] = True
     plan.plan_json = plan_json
     flag_modified(plan, "plan_json")
+    record_prescriptions(db, plan)
     db.commit()
     db.refresh(plan)
 
@@ -832,7 +970,10 @@ def set_prescriptions(
         raise PrescriptionError(errors)
 
     for key, rx in staged.items():
-        planned[key]["_prescription"] = rx
+        # An unchanged prescription keeps its id (and its record); a changed one starts a new record.
+        old = planned[key].get("_prescription") or {}
+        same = old.get("id") and {k: v for k, v in old.items() if k != "id"} == rx
+        planned[key]["_prescription"] = {**rx, "id": old["id"] if same else uuid.uuid4().hex}
     if trainer_notes is not None:
         plan.trainer_notes = trainer_notes.strip()
     rebuild(db, plan_json)
@@ -972,7 +1113,7 @@ def approve_and_push(db: Session, hevy: HevyClient, plan: WeeklyPlan, revision: 
         if replaced:
             plan_json["_replaced_plans"] = [old.id for old in replaced]
         plan.status = "approved"
-        plan.approved_at = datetime.utcnow()
+        plan.approved_at = datetime.now(timezone.utc).replace(tzinfo=None)  # naive UTC, as the column stores
         state = get_state(db)
         state.current_week += 1
         if state.is_cold_start and state.current_week > 2:
