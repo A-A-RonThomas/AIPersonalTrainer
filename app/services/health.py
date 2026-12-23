@@ -1,8 +1,9 @@
 """
 Garmin-derived numbers, computed here so Claude never does the arithmetic.
 
-Recovery is context for Claude's downgrade-only review. It never reaches the progression
-engine: good recovery can't push a lift further, and no Garmin data means planning carries on.
+Recovery is supporting evidence for Claude's prescriptions, never a reason on its own: it never
+reaches the validator or the engine, good recovery can't justify doing more, and no Garmin data
+means planning carries on.
 """
 
 from datetime import date, timedelta

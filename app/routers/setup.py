@@ -11,6 +11,7 @@ from app.database import get_db
 from app.engine.classifier import classify_template
 from app.hevy.adapter import HevyClient
 from app.models import ExerciseHistory, ExerciseTemplate, ProgramState
+from app.services.planning import hevy_sets
 from app.templating import templates
 
 router = APIRouter()
@@ -127,15 +128,7 @@ async def cold_start(request: Request, db: Session = Depends(get_db)):
             if not slot or slot == "running":
                 continue
 
-            sets_data = [
-                {
-                    "reps": s.get("reps") or 0,
-                    "load_lbs": round(((s.get("weight_kg") or 0) * 2.2046) / 5) * 5,
-                    "completed": True,
-                }
-                for s in ex.get("sets", [])
-                if s.get("type") == "normal"
-            ]
+            sets_data = hevy_sets(ex)
 
             existing = db.query(ExerciseHistory).filter(
                 ExerciseHistory.exercise_template_id == template_id,
@@ -151,6 +144,7 @@ async def cold_start(request: Request, db: Session = Depends(get_db)):
                     week_number=0,
                     sets_data=sets_data,
                     hevy_workout_id=workout.get("id"),
+                    notes=(ex.get("notes") or "").strip() or None,
                 ))
                 seeded += 1
 

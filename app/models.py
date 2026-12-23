@@ -96,7 +96,31 @@ class ExerciseHistory(Base):
     slot: Mapped[str] = mapped_column(String(100))  # e.g. "chest_compound"
     workout_date: Mapped[date] = mapped_column(Date)
     week_number: Mapped[int] = mapped_column(Integer)
-    sets_data: Mapped[list] = mapped_column(JSONB)  # [{reps, load_kg, completed}]
-    notes: Mapped[str | None] = mapped_column(Text)
+    sets_data: Mapped[list] = mapped_column(JSONB)  # [{reps, load_lbs, completed, set_type, rpe}]; rpe None when not logged
+    notes: Mapped[str | None] = mapped_column(Text)  # the exercise's note on that workout in Hevy
     hevy_workout_id: Mapped[str | None] = mapped_column(String(100))
     eased: Mapped[bool] = mapped_column(default=False, server_default="false")  # done as the lighter version; not evaluated
+
+
+class Prescription(Base):
+    """One of Claude's prescriptions as it was made — with the evidence it saw and the engine's
+    suggestion — and, once the session is synced from Hevy, what actually happened."""
+    __tablename__ = "prescriptions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    rx_id: Mapped[str] = mapped_column(String(32), unique=True)  # the "id" in plan_json's _prescription
+    plan_id: Mapped[int] = mapped_column(ForeignKey("weekly_plans.id", ondelete="CASCADE"))
+    day_of_week: Mapped[str] = mapped_column(String(10))
+    slot: Mapped[str] = mapped_column(String(100))
+    exercise_template_id: Mapped[str] = mapped_column(String(100))
+    exercise_name: Mapped[str] = mapped_column(String(200))
+    sets: Mapped[int] = mapped_column(Integer)
+    reps: Mapped[int] = mapped_column(Integer)
+    load_lbs: Mapped[float] = mapped_column(Float)
+    target_rpe: Mapped[float] = mapped_column(Float)
+    reason: Mapped[str] = mapped_column(Text)
+    evidence: Mapped[dict] = mapped_column(JSONB, default=dict)  # exercise_evidence for it, when prescribed
+    engine_suggestion: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    history_id: Mapped[int | None] = mapped_column(ForeignKey("exercise_history.id", ondelete="SET NULL"), nullable=True)
+    outcome: Mapped[dict | None] = mapped_column(JSONB, nullable=True)

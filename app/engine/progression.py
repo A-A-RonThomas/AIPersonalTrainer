@@ -5,8 +5,8 @@ Converted to/from kg only at the Hevy API boundary.
 Three goal schemes, selected on ProgramState.goal:
   endurance    – load never climbs. Progress is made by climbing reps within a
                  band, then adding a set and resetting reps. Load only ever
-                 moves down (deload on missed reps, or the one-time transition
-                 cut when an exercise is still on a lower-rep scheme).
+                 moves down (deload on missed reps, or the one-time goal-switch
+                 transition, which never adds weight under endurance).
   strength     – sets are fixed; load climbs instead. Progress is made by
                  climbing reps within a (low) band, then bumping load and
                  resetting reps. Load moves down only on deload.
@@ -15,7 +15,8 @@ Three goal schemes, selected on ProgramState.goal:
                  higher rep band and a fixed 3-set cold-start default.
 
 Decision per exercise per week:
-  transition    – exercise still shows a lower rep band than the active scheme → cut load, reset reps (endurance only)
+  transition    – the latest reps fall outside the active scheme's band (a goal switch) → load repriced
+                  from e1RM for the bottom of the new band
   progress_reps – all sets hit all reps, under rep cap → +1 rep
   add_set       – endurance, all sets hit all reps, at rep cap, under set cap → +1 set, reps reset
   progress_load – strength/hypertrophy, all sets hit all reps, at rep cap → load up, reps reset
@@ -31,7 +32,7 @@ REP_BAND_MIN = 12
 REP_BAND_MAX = 20
 MAX_SETS = 5
 DELOAD_FACTOR = 0.9
-TRANSITION_FACTOR = 0.7  # one-time load cut when moving off the old low-rep scheme
+TRANSITION_RPE = 8  # effort a goal-switch transition prices the new rep target at
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,11 @@ def get_scheme(goal: str) -> ProgressionScheme:
 def round5(lbs: float) -> int:
     """Round to nearest 5 lb increment."""
     return round(lbs / 5) * 5
+
+
+def floor5(lbs: float) -> int:
+    """Round down to a 5 lb increment — for loads derived from an estimate."""
+    return int(lbs // 5) * 5
 
 
 @dataclass
@@ -135,25 +141,4 @@ def evaluate_sets(
         "hold", round5(load_lbs), current_reps, current_sets,
         f"{failed}/{total} sets short of {current_reps} reps → repeating {current_sets}×{current_reps} @ {round5(load_lbs)} "
         f"(deloads if missed again)",
-    )
-
-
-def hold_alternative(current_reps: int, current_sets: int, current_load: float) -> ProgressionDecision:
-    """Pre-computed conservative alternative to a proposed progression — used only by the
-    Claude bounded-review step, which may pick this instead of the engine's default but
-    can never invent its own numbers."""
-    return ProgressionDecision(
-        "hold", round5(current_load), current_reps, current_sets,
-        "coach review held back this week's progression",
-    )
-
-
-def deload_alternative(
-    current_reps: int, current_sets: int, current_load: float, scheme: ProgressionScheme,
-) -> ProgressionDecision:
-    """Pre-computed conservative alternative to a proposed progression or a hold — see hold_alternative."""
-    deload = round5(current_load * scheme.deload_factor)
-    return ProgressionDecision(
-        "deload", deload, scheme.rep_min, current_sets,
-        f"coach review deloaded this week — {deload} lbs, reset to {scheme.rep_min} reps",
     )

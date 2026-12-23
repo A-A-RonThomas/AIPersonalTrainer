@@ -12,15 +12,15 @@ I built it for myself and use it for my own training.
 
 ## Who decides what
 
-Language models are good at reading "my left shoulder's cranky" and bad at being trusted with the same arithmetic every week, so the work is split:
+Claude programs the week like a coach would, from what I actually lifted. Plain code supplies the evidence and holds the line on limits that shouldn't depend on anyone's judgment:
 
-| | Decides | Can't |
+| | Does | Can't |
 |---|---|---|
-| **The engine** (plain Python) | Every set, rep, and weight, from logged results | Read notes |
-| **Claude** | Which exercises, how to respond to notes, whether to hold back | Set a number, or make anything harder than the engine allows |
+| **Claude** | Picks exercises, reads my notes, and writes every set, rep, weight and target RPE, with a reason | Get a week past the limits, or send anything to Hevy |
+| **The app** (plain Python) | Syncs Hevy, estimates 1-rep maxes from reps and RPE, tracks how each prescription went, and checks every week against hard limits | Change Claude's numbers: it rejects a week, with every error, and Claude fixes it |
 | **Me** | Whether a plan goes to Hevy | |
 
-Claude picks from menus the engine builds, and anything off-menu is rejected. The tools that write to Hevy are hidden from Claude altogether. Only my tap on a card can run them, and only if the plan still matches what that card shows.
+The limits: reps and sets inside the goal's ranges, target RPE capped, a load no heavier than 105% of what my estimated max supports, no extra weight under endurance or on a lift I've flagged for pain, sensible weekly volume per muscle group. The tools that write to Hevy are hidden from Claude altogether. Only my tap on a card can run them, and only if the plan still matches what that card shows.
 
 ```mermaid
 flowchart LR
@@ -28,8 +28,8 @@ flowchart LR
     Claude <-->|MCP tools| App
     Me -->|Approve button| App
     subgraph App[This app, on my home server]
-        Menu[Checks Claude's choices] --> Engine[Progression engine]
-        Engine <--> DB[(Postgres)]
+        Evidence[Evidence: e1RM, RPE, outcomes] <--> DB[(Postgres)]
+        Limits[Checks every prescription against the limits] <--> DB
     end
     Hevy[Hevy: logged workouts] --> App
     Garmin[Garmin: sleep, HRV, resting HR] --> App
@@ -41,11 +41,11 @@ flowchart LR
 **Each week:**
 
 1. I ask Claude to plan next week, with any notes ("bored of barbell rows").
-2. It syncs my Hevy history, picks exercises, and reviews the progressions the engine proposes.
+2. It syncs my Hevy history, picks exercises, and writes each lift's prescription from my recent sessions, RPE and how last week's prescriptions went. The app rejects anything outside the limits and Claude fixes it.
 3. The week appears as a card. I ask for changes in the chat ("move Thursday to Friday") until I'm happy with it.
 4. I tap **Approve & push to Hevy**.
 
-**Each morning,** I can ask how I recovered. Claude compares last night with my own last four weeks, and if it was rough, asks whether I want the lighter version: same weights, one set fewer per lift. Lighter days don't count for or against progression.
+**Each morning,** I can ask how I recovered. Claude compares last night with my own last four weeks, and if it was rough, asks whether I want the lighter version: same weights, one set fewer per lift. Lighter days don't count as a miss.
 
 <img src="docs/images/morning-check.png" width="380" alt="The morning check card: last night's sleep, HRV, and resting heart rate next to normal, then the planned and lighter versions of the day's workout">
 
@@ -152,7 +152,7 @@ Ask in plain words, or use the prompts in Claude Desktop's + menu:
 
 | Prompt | What happens |
 |---|---|
-| **Plan next week** prompt (profile, notes) | Syncs Hevy, evaluates last week, builds the plan, shows the card |
+| **Plan next week** prompt (profile, notes) | Syncs Hevy, gathers the evidence, Claude writes the prescriptions, shows the card |
 | **Morning check** prompt | Compares last night with your normal and shows today's workout, planned and lighter |
 | **Show this week** prompt | Redraws the current week as a card |
 | **Change this week** prompt, or just ask | Swaps exercises or moves days, then redraws the card |
@@ -168,7 +168,7 @@ Ask in plain words, or use the prompts in Claude Desktop's + menu:
 
 Set `GARMIN_API_KEY`, and set `GARMIN_PROFILE` to the exercise profile of whoever wears the watch.
 
-- **Planning:** Claude sees how your last 7 days of HRV, sleep, and resting heart rate compare with your own previous 28. Poor recovery can turn a progression into a hold. It never makes a week harder.
+- **Planning:** Claude sees how your last 7 days of HRV, sleep, and resting heart rate compare with your own previous 28. Poor recovery can be a reason to hold a heavy lift, but never to deload by itself, and good recovery never makes a week harder.
 - **Any other chat:** ask for your steps, calories burned, or sleep ("use my steps from the last week to plan meals") and Claude calls `get_daily_health`. It covers up to 90 days at a time.
 
 Garmin keys last a year at most. When yours expires, create a new one and update `.env`; until then planning carries on without recovery data.
@@ -177,15 +177,24 @@ Garmin keys last a year at most. When yours expires, create a new one and update
 
 Sync your watch with Garmin Connect, then ask Claude for your morning check. Claude compares last night's sleep, HRV, and resting heart rate with your previous 28 days. If recovery was bad, it asks whether you want an easier day.
 
-The lighter version keeps the same weights and reps with one set fewer per lift. To switch, click **Use the lighter version** on the card, or open `/today` in the web app (handy on a phone). Only that day's Hevy routine changes, and you can switch back. The routine is marked `(light)`; keep that in the title, because it's how the app knows not to count the session for or against your progression.
+The lighter version keeps the same weights and reps with one set fewer per lift. To switch, click **Use the lighter version** on the card, or open `/today` in the web app (handy on a phone). Only that day's Hevy routine changes, and you can switch back. The routine is marked `(light)`; keep that in the title, because it's how the app knows the missing set wasn't a miss.
 
-### How progression is decided
+### How each week's numbers are decided
 
-- Each logged set is scored against the reps the approved plan prescribed that week.
-- All sets hit: +1 rep. At the top of the rep range: more load (strength/hypertrophy) or one more set (endurance), with reps reset.
-- First session with missed reps: repeat the same weight and reps.
-- Missed again the next session at the same prescription, or had to drop the weight on 2+ sets: deload ~10% and reset reps.
-- Claude can only make a decision more conservative (progress → hold or deload, hold → deload for pain notes), never pick its own numbers.
+- **Evidence:** for every exercise, the last 8 weeks of sessions (planned vs done, with RPE), an estimated 1-rep max (e1RM = load × (1 + (reps + 10 − RPE) / 30), median of the last 3 sessions, marked low confidence when RPE wasn't logged or reps were over 10), and how each past prescription went: hit or missed, RPE against target, e1RM change. Warm-ups never count.
+- **Claude** writes the sets, reps, weight and target RPE, with a reason shown on the card. It also sees what a simple double-progression rule would do, and the card shows that number where Claude differs.
+- **Limits,** checked in code before anything is saved and again before anything reaches Hevy (defaults in [app/engine/limits.py](app/engine/limits.py); override any of them with a JSON file named in `LIMITS_FILE`):
+
+  | Rule | Default |
+  |---|---|
+  | Reps | strength 4–6 compound / 6–12 isolation; hypertrophy 6–12 / 8–15; endurance 12–20 |
+  | Sets per exercise | strength 3–5, hypertrophy 2–4, endurance 2–5 |
+  | Target RPE | at most 9 on compounds, 10 on isolation |
+  | Weight | implied e1RM at most 105% of current; 5 lb steps; 45 lb minimum on barbell compounds |
+  | Endurance | no weight above last session's top set |
+  | Pain | no increase on a lift flagged by Claude or by a pain word in my notes |
+  | New exercise | the reason names the lift its weight was worked out from |
+  | Weekly volume | 3–20 working sets per muscle group |
 
 ## Running on the home server
 
@@ -205,15 +214,32 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now personal-trainer
 ```
 
-Update:
+Update (back up first; a migration can change data):
 
 ```bash
 cd ~/AIPersonalTrainer
+set -a; . ./.env; set +a              # loads DATABASE_URL for pg_dump
+pg_dump -Fc "$DATABASE_URL" > ~/trainer-backup-$(date +%F-%H%M).dump
 git pull
 venv/bin/pip install -r requirements.txt
 venv/bin/alembic upgrade head
 sudo systemctl restart personal-trainer
 ```
+
+To test a branch before merging it, use `git fetch && git checkout <branch>` in place of `git pull`.
+
+Roll back to the backup and the code it matched:
+
+```bash
+cd ~/AIPersonalTrainer
+set -a; . ./.env; set +a
+sudo systemctl stop personal-trainer
+git checkout main                     # or the commit you were on
+pg_restore --clean --if-exists -d "$DATABASE_URL" ~/trainer-backup-<date>.dump
+sudo systemctl start personal-trainer
+```
+
+Restoring the backup undoes data changes the code made too, such as the one-time Hevy backfill, so use it rather than `alembic downgrade` alone.
 
 `/mcp` rejects requests whose Host header isn't localhost (DNS-rebinding protection). To reach it over Tailscale, list the hostnames in `.env`:
 

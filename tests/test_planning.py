@@ -7,8 +7,8 @@ import pytest
 from app.engine.split import DAYS_OF_WEEK, date_of, week_split
 from app.models import ExerciseHistory, ExerciseTemplate
 from app.services import planning
-from app.services.planning import PlanningError
-from conftest import approved_plan, workout
+from app.services.planning import PlanningError, PrescriptionError
+from conftest import approved_plan, full_week, workout
 
 SUNDAY = date(2026, 12, 13)
 
@@ -26,10 +26,9 @@ def draft(db, hevy, set_today):
 
 @pytest.fixture
 def ready(db, draft):
-    """A finished draft for the week of Dec 13, every load set to 100."""
+    """A finished draft for the week of Dec 13, every exercise 3 x 8 @ 100 at RPE 8."""
     planning.set_picks(db, draft, first_options(db, draft))
-    loads = {c["exercise_template_id"]: 100 for c in planning.coaching_menu(db, draft)["cold_start"]}
-    return planning.set_coaching(db, draft, {}, loads, "Notes.")
+    return planning.set_prescriptions(db, draft, full_week(db, draft), "Notes.")
 
 
 def approve(db, hevy, plan):
@@ -106,27 +105,83 @@ def test_picks_outside_the_menu_are_rejected(db, draft, day, slot, pick):
     assert not any(d["exercises"] for d in draft.plan_json["days"])
 
 
-def test_claude_cannot_set_numbers_the_engine_owns(db, draft):
+def exercise(plan, day, slot):
+    return next(e for d in plan.plan_json["days"] if d["day_of_week"] == day for e in d["exercises"] if e["slot"] == slot)
+
+
+def test_claudes_prescription_becomes_the_sets_and_the_engine_stays_a_reference(db, draft):
     db.add(ExerciseHistory(exercise_template_id="chest_compound-1", exercise_name="bench", slot="chest_compound",
                            workout_date=date(2026, 12, 7), week_number=4,
                            sets_data=[{"reps": 8, "load_lbs": 150, "completed": True}] * 3))
     db.commit()
     planning.set_picks(db, draft, first_options(db, draft))
-    with pytest.raises(PlanningError, match="already priced"):
-        planning.set_coaching(db, draft, {}, {"chest_compound-1": 300}, None)
-    with pytest.raises(PlanningError, match="must be 'accept' or one of"):
-        planning.set_coaching(db, draft, {"chest_compound-1": "progress_load"}, {}, None)
+    week = full_week(db, draft, reason="compared to chest_compound 1",
+                     sunday={"chest_compound": dict(sets=4, reps=6, load_lbs=155, target_rpe=8.5, reason="150 x 8 clean")})
+    planning.set_prescriptions(db, draft, week, None)
 
-    def bench():
-        sets = next(e for e in draft.plan_json["days"][0]["exercises"] if e["slot"] == "chest_compound")["sets"]
-        return len(sets), sets[0]["reps"], sets[0]["load_lbs"]
-    assert bench() == (3, 9, 150)
-    planning.set_coaching(db, draft, {"chest_compound-1": "hold"}, {}, None)
-    assert bench() == (3, 8, 150)
+    bench = exercise(draft, "sunday", "chest_compound")
+    assert [(st["reps"], st["load_lbs"], st["rpe_target"]) for st in bench["sets"]] == [(6, 155, 8.5)] * 4
+    assert bench["_engine"]["sets"] == 3 and bench["_engine"]["reps"] == 9 and bench["_engine"]["load_lbs"] == 150
+    row = next(e for d in planning.plan_view(db, draft)["days"] for e in d["exercises"] if e["slot"] == "chest_compound")
+    assert row["reason"] == "150 x 8 clean" and row["engine"] == {"sets": 3, "reps": 9, "load_lbs": 150}
+    assert row["no_history"] is False
+    assert draft.plan_json["_generation"]["stage"] == "ready"
 
 
-@pytest.mark.parametrize("equipment, borrowed", [("machine", True), ("dumbbell", False), ("none", False)])
-def test_a_new_exercise_only_borrows_weight_from_the_same_equipment(db, draft, equipment, borrowed):
+def test_an_invalid_week_returns_every_error_and_saves_nothing(db, draft):
+    planning.set_picks(db, draft, first_options(db, draft))
+    week = full_week(db, draft, sunday={"chest_compound": dict(reps=0, target_rpe=8.3, reason=" "),
+                                        "bicep": dict(template_id="bicep-2")})
+    week = [e for e in week if not (e["day"] == "monday" and e["slot"] == "calf")]
+    week.append(dict(week[0]))
+    week.append({**week[1], "day": "tuesday"})
+    before = planning.plan_revision(draft)
+    with pytest.raises(PrescriptionError) as rejected:
+        planning.set_prescriptions(db, draft, week, "Notes.")
+    found = {(e["day"], e["slot"], e["rule"]) for e in rejected.value.errors}
+    assert found == {
+        ("sunday", "chest_compound", "out_of_bounds"), ("sunday", "chest_compound", "invalid_value"),
+        ("sunday", "chest_compound", "missing_reason"), ("sunday", "bicep", "exercise_mismatch"),
+        ("monday", "calf", "missing"), (week[0]["day"], week[0]["slot"], "duplicate"),
+        ("tuesday", week[1]["slot"], "unknown_slot"),
+    }
+    assert all(set(e) == {"day", "slot", "rule", "submitted", "allowed", "message"} for e in rejected.value.errors)
+    db.refresh(draft)
+    assert planning.plan_revision(draft) == before and draft.trainer_notes is None
+    assert not any(e.get("_prescription") for d in draft.plan_json["days"] for e in d["exercises"])
+
+
+def test_a_swapped_in_exercise_needs_a_new_prescription(db, hevy, ready):
+    planning.swap_exercise(db, ready, "sunday", "bicep", "bicep-2")
+    assert exercise(ready, "sunday", "bicep")["sets"] == []
+    with pytest.raises(PlanningError, match="Needs a prescription first: sunday bicep"):
+        approve(db, hevy, ready)
+    entry = dict(day="sunday", slot="bicep", template_id="bicep-2", sets=2, reps=10, load_lbs=30, target_rpe=9, reason="like bicep 1")
+    planning.set_prescriptions(db, ready, [entry], None)  # just the swapped exercise; the rest are kept
+    assert len(exercise(ready, "sunday", "bicep")["sets"]) == 2
+    approve(db, hevy, ready)
+    assert ready.status == "approved" and len(hevy.calls) == 4
+
+
+def test_moving_a_day_keeps_its_prescriptions(db, ready):
+    planning.set_prescriptions(db, ready, [dict(day="monday", slot="calf", template_id="calf-1", sets=4, reps=12,
+                                                load_lbs=200, target_rpe=8, reason="calf")], None)
+    planning.move_workout(db, ready, "monday", "tuesday")
+    assert [(len(e["sets"]), e["sets"][0]["load_lbs"]) for e in [exercise(ready, "tuesday", "calf")]] == [(4, 200)]
+
+
+def test_a_week_from_before_claude_prescribed_keeps_its_sets_when_edited(db, hevy, set_today):
+    set_today(2026, 12, 14)
+    old = approved_plan(db, 4, SUNDAY, {"sunday": ("upper", {"chest_compound-1": (3, 7, 185), "bicep-1": (2, 10, 50)})})
+    planning.move_workout(db, old, "sunday", "tuesday")
+    assert [(len(e["sets"]), e["sets"][0]["reps"], e["sets"][0]["load_lbs"]) for e in
+            next(d for d in old.plan_json["days"] if d["day_of_week"] == "tuesday")["exercises"]] == [(3, 7, 185), (2, 10, 50)]
+
+
+@pytest.mark.parametrize("equipment, suggested", [("machine", True), ("dumbbell", False), ("none", False)])
+def test_a_new_exercise_only_borrows_weight_from_the_same_equipment(db, draft, equipment, suggested):
+    """Cable crunch weight once landed on a hanging knee raise. A new exercise gets an engine
+    suggestion from its slot's last exercise only on the same equipment."""
     db.query(ExerciseTemplate).update({"equipment": "machine"})
     db.query(ExerciseTemplate).filter_by(template_id="core-2").update({"equipment": equipment})
     db.add(ExerciseHistory(exercise_template_id="core-1", exercise_name="cable crunch", slot="core",
@@ -136,10 +191,10 @@ def test_a_new_exercise_only_borrows_weight_from_the_same_equipment(db, draft, e
     picks = first_options(db, draft)
     picks["monday"]["core"] = "core-2"
     planning.set_picks(db, draft, picks)
-    ex = next(e for e in draft.plan_json["days"][1]["exercises"] if e["slot"] == "core")
-    cold = {c["exercise_template_id"] for c in planning.coaching_menu(db, draft)["cold_start"]}
-    assert (ex["sets"][0]["load_lbs"] == 170) == borrowed
-    assert ("core-2" in cold) != borrowed
+    item = next(i for i in planning.prescription_menu(db, draft)["exercises"] if i["day"] == "monday" and i["slot"] == "core")
+    assert ("engine_suggestion" in item) == suggested and item["no_history"] is True
+    if suggested:
+        assert item["engine_suggestion"]["load_lbs"] == 170
 
 
 # Nothing reaches Hevy without an approval of exactly what was shown
@@ -164,6 +219,32 @@ def test_an_unfinished_plan_cannot_be_approved(db, hevy, draft):
     with pytest.raises(PlanningError):
         approve(db, hevy, draft)
     assert hevy.calls == []
+
+
+def test_approving_a_second_plan_for_a_week_supersedes_the_first(db, hevy, ready, set_today):
+    approve(db, hevy, ready)
+    first = ready
+    replan = planning.prepare_week(db, hevy, "", "", SUNDAY)
+    planning.set_picks(db, replan, first_options(db, replan))
+    planning.set_prescriptions(db, replan, full_week(db, replan), None)
+    approve(db, hevy, replan)
+    db.refresh(first)
+    assert (first.status, replan.status) == ("superseded", "approved")
+    assert replan.plan_json["_replaced_plans"] == [first.id]
+    assert planning.current_plan(db, SUNDAY).id == replan.id
+    with pytest.raises(PlanningError, match="replaced"):
+        planning.move_workout(db, first, "sunday", "saturday")
+
+    # A session done from the first plan's routine is still scored against it.
+    set_today(2026, 12, 19)
+    hevy.workouts = [workout(f"W{first.week_number} Upper — Dec 13", "2026-12-13T17:00:00+00:00", {"bicep-1": [(8, 100)] * 3})]
+    planning.sync_recent_workouts(db, hevy)
+    assert db.query(ExerciseHistory).one().week_number == first.week_number
+
+
+def test_the_target_rpe_reaches_hevy_in_the_exercise_notes(db, hevy, ready):
+    approve(db, hevy, ready)
+    assert {ex["notes"] for _, routine in hevy.calls for ex in routine["exercises"]} == {"Target RPE 8"}
 
 
 def test_editing_an_approved_week_waits_for_another_approval(db, hevy, ready):

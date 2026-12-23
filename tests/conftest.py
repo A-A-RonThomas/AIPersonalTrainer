@@ -115,13 +115,15 @@ def hevy(monkeypatch):
     return fake
 
 
-def workout(title: str, start: str, sets: dict[str, list[tuple[int, int]]]) -> dict:
-    """A completed Hevy workout: sets = {template_id: [(reps, lbs), ...]}."""
+def workout(title: str, start: str, sets: dict[str, list[tuple]], notes: dict[str, str] | None = None) -> dict:
+    """A completed Hevy workout: sets = {template_id: [(reps, lbs[, rpe[, set type]]), ...]}."""
+    def hevy_set(reps, lbs, rpe=None, kind="normal"):
+        return {"type": kind, "reps": reps, "weight_kg": lbs / 2.2046, "rpe": rpe}
     return {
         "id": f"{title}@{start}", "title": title, "start_time": start,
         "exercises": [
-            {"exercise_template_id": tid, "title": tid,
-             "sets": [{"type": "normal", "reps": r, "weight_kg": lbs / 2.2046} for r, lbs in done]}
+            {"exercise_template_id": tid, "title": tid, "notes": (notes or {}).get(tid, ""),
+             "sets": [hevy_set(*d) for d in done]}
             for tid, done in sets.items()
         ],
     }
@@ -144,3 +146,15 @@ def approved_plan(db, week: int, start: date, days: dict) -> WeeklyPlan:
     db.add(plan)
     db.commit()
     return plan
+
+
+def full_week(db, plan, reason="test", **overrides) -> list[dict]:
+    """A prescription for every exercise on a plan: 3 x 8 @ 100 at RPE 8, except
+    overrides = {day: {slot: {field: value}}}."""
+    entries = []
+    for item in planning.prescription_menu(db, plan)["exercises"]:
+        entry = dict(day=item["day"], slot=item["slot"], template_id=item["template_id"],
+                     sets=3, reps=8, load_lbs=100, target_rpe=8, reason=reason)
+        entry.update(overrides.get(item["day"], {}).get(item["slot"], {}))
+        entries.append(entry)
+    return entries

@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     mcp_api_key: str = ""
     # Hostname /mcp is published to the internet under, e.g. by Tailscale Funnel. Requires mcp_api_key.
     mcp_public_host: str = ""
+    # Optional JSON file overriding the prescription limits in app/engine/limits.py.
+    limits_file: str = ""
 
     # "ignore" so a leftover ANTHROPIC_API_KEY in an older .env doesn't fail startup.
     model_config = {"env_file": ".env", "extra": "ignore"}

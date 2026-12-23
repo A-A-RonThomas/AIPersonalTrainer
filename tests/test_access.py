@@ -82,10 +82,14 @@ def test_a_week_from_plan_to_approval(db, hevy, set_today, monkeypatch):
             return result
 
         menu = json.loads(text(await call("prepare_week")))
+        assert menu["limits"]["reps"]["compound"] == [6, 12] and menu["exercise_evidence"] == {}
         picks = {d["day_of_week"]: {s["slot"]: s["options"][0]["template_id"] for s in d["slots"]} for d in menu["days"]}
-        coaching = json.loads(text(await call("choose_exercises", plan_id=menu["plan_id"], picks=picks)))
-        loads = {c["exercise_template_id"]: 52 for c in coaching["cold_start"]}
-        card = (await call("finalize_week", plan_id=menu["plan_id"], cold_start_loads=loads, trainer_notes="Go.")).structured_content
+        chosen = json.loads(text(await call("choose_exercises", plan_id=menu["plan_id"], picks=picks)))
+        week = [dict(day=i["day"], slot=i["slot"], template_id=i["template_id"], sets=3, reps=8, load_lbs=50,
+                     target_rpe=8, reason="test") for i in chosen["exercises"]]
+        bad = await client.call_tool("finalize_week", {"plan_id": menu["plan_id"], "prescriptions": week[1:]})
+        assert bad.is_error and '"rule": "missing"' in text(bad)
+        card = (await call("finalize_week", plan_id=menu["plan_id"], prescriptions=week, trainer_notes="Go.")).structured_content
         assert {e["load_lbs"] for d in card["days"] for e in d["exercises"]} == {50}
         assert hevy.calls == []
         approved = await call("approve_week", plan_id=menu["plan_id"], revision=card["revision"])
@@ -129,3 +133,17 @@ def test_pages_load_and_the_today_page_can_switch(db, hevy, set_today, monkeypat
     assert hevy.calls == []
     assert web.post(url, data={"version": "lighter", "revision": revision}, follow_redirects=False).status_code == 303
     assert hevy.titles == [("PUT", "W4 Upper (light) — Dec 13")]
+
+
+def test_the_instructions_put_claude_in_charge_of_the_numbers_inside_the_limits():
+    from app.mcp_server.instructions import INSTRUCTIONS
+    text_ = " ".join(INSTRUCTIONS.split()).lower()
+    for gone in ("never write sets", "you never write", "never more aggressive than the engine",
+                 "bounded review", "cold_start_loads", "accept"):
+        assert gone not in text_, gone
+    for rule in ("several sessions, not one good or bad day", "actually lifted, not what was planned",
+                 "engine_suggestion is a reference", "work the load out from the current e1rm",
+                 "never a reason on its own", "it never justifies a deload by itself", "missing or low confidence",
+                 "fix every listed error and call finalize_week again",
+                 "you can never approve a week, push anything to hevy", "never say or imply you have done them"):
+        assert rule in text_, rule

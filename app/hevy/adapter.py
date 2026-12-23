@@ -152,11 +152,16 @@ class HevyClient:
                 "custom_metric": None,
             }
 
+        def _notes(ex: dict) -> str | None:
+            """Routine sets have no RPE field, so the target goes in the exercise's notes."""
+            rpe = next((st.get("rpe_target") for st in ex["sets"] if st.get("rpe_target") is not None), None)
+            return f"Target RPE {rpe:g}" if rpe is not None else None
+
         exercises = [
             {
                 "exercise_template_id": ex["exercise_template_id"],
                 "superset_id": ex.get("superset_id"),
-                "notes": None,
+                "notes": _notes(ex),
                 "sets": [_to_hevy_set(s) for s in ex["sets"]],
             }
             for ex in day["exercises"]

@@ -43,23 +43,22 @@
           <td>
             <div class="exercise-name">{{ ex.name }}</div>
             <div class="slot-label">{{ ex.slot }}</div>
+            {% if ex.reason %}<div class="slot-label">{% if ex.no_history %}<strong>no history</strong> · {% endif %}{% if ex.pain %}<strong style="color:#c55">pain flagged</strong> · {% endif %}{{ ex.reason }}</div>{% endif %}
           </td>
           <td>
-            {{ ex.sets }} × {{ ex.reps if ex.reps else "—" }}
+            {% if ex.action == "needs_prescription" %}<span style="color:#c55">needs a prescription</span>{% else %}{{ ex.sets }} × {{ ex.reps }}{% if ex.target_rpe is not none %} · RPE {{ ex.target_rpe }}{% endif %}{% endif %}
+            {% if ex.engine %}<div class="slot-label">engine: {{ ex.engine.sets }}×{{ ex.engine.reps }} @ {{ ex.engine.load_lbs }}</div>{% endif %}
             {% if view.has_last_week and ex.last_week and (ex.last_week.name != ex.name or ex.last_week.sets != ex.sets or ex.last_week.reps != ex.reps or ex.last_week.load_lbs != ex.load_lbs) %}
               <div class="slot-label">was {% if ex.last_week.name != ex.name %}{{ ex.last_week.name }} {% endif %}{{ ex.last_week.sets }}×{{ ex.last_week.reps }}{% if ex.last_week.load_lbs %} @ {{ ex.last_week.load_lbs }}{% endif %}</div>
             {% endif %}
           </td>
           <td>
-            {% if ex.load_lbs %}{{ ex.load_lbs }} lbs{% else %}<span style="color:#555">TBD</span>{% endif %}
+            {% if ex.load_lbs %}{{ ex.load_lbs }} lbs{% elif ex.action != "needs_prescription" %}<span style="color:#555">bodyweight</span>{% endif %}
           </td>
           <td>
-            {% if ex.action in ("progress_reps", "add_set", "progress_load") %}
-              <span class="diff-up" title="{{ ex.reason }}">▲</span>
-            {% elif ex.action in ("deload", "transition") %}
-              <span class="diff-down" title="{{ ex.reason }}">▼</span>
-            {% elif ex.action %}
-              <span class="diff-hold" title="{{ ex.reason }}">—</span>
+            {% if ex.action == "up" %}<span class="diff-up">▲</span>
+            {% elif ex.action == "down" %}<span class="diff-down">▼</span>
+            {% elif ex.action == "same" %}<span class="diff-hold">—</span>
             {% endif %}
           </td>
         </tr>
@@ -75,7 +74,7 @@
 <div class="card" style="margin-top:2rem;">
   {% if view.stage != "ready" %}
     <div class="card-header">In progress</div>
-    <p style="color:#888; font-size:0.85rem;">Claude is still building this week (exercise picks / coaching review).</p>
+    <p style="color:#888; font-size:0.85rem;">Claude is still building this week (exercise picks / prescriptions).</p>
   {% elif view.status == "draft" or view.unpushed_changes %}
     <div class="card-header">{{ "Approve & push to Hevy" if view.status == "draft" else "Push changes to Hevy" }}</div>
     <p style="color:#888; font-size:0.85rem; margin-bottom:1rem;">
