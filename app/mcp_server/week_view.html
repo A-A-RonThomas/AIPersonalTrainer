@@ -25,6 +25,7 @@
   .pill { padding: 2px 8px; border-radius: 999px; background: var(--bg2); border: 1px solid var(--border); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
   .pill.draft { color: light-dark(#8a6d00, #fff176); }
   .pill.approved { color: var(--up); }
+  .pill.superseded { color: var(--muted); text-decoration: line-through; }
   .meta .title { font-weight: 700; font-size: 14px; margin-right: 4px; }
   .notes { background: var(--bg2); border-left: 3px solid var(--accent); border-radius: 4px; padding: 8px 10px; margin-bottom: 10px; white-space: pre-wrap; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 8px; }
@@ -41,6 +42,9 @@
   .rx { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .was { color: var(--muted); font-size: 11px; text-align: right; }
   .tbd { color: var(--down); }
+  .rpe { color: var(--muted); font-size: 11px; }
+  .why { grid-column: 1 / -1; color: var(--muted); font-size: 11px; line-height: 1.35; margin-top: 2px; }
+  .flag { color: var(--accent); font-weight: 600; }
   .arrow { text-align: center; }
   .up { color: var(--up); } .down { color: var(--down); } .hold { color: var(--muted); } .cold { color: var(--accent); }
   .actions { margin-top: 10px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -113,15 +117,24 @@
   const rx = (e) => `${e.sets}×${e.reps ?? "—"}` + (e.load_lbs ? ` @ ${e.load_lbs}` : "");
 
   function arrow(a) {
-    if (["progress_reps", "add_set", "progress_load"].includes(a)) return ['up', '▲'];
-    if (["deload", "transition"].includes(a)) return ['down', '▼'];
-    if (a === "cold_start") return ['cold', '●'];
+    if (a === "up") return ['up', '▲'];
+    if (a === "down") return ['down', '▼'];
+    if (a === "new") return ['cold', '●'];
+    if (a === "needs_prescription") return ['tbd', '?'];
     return ['hold', '—'];
   }
 
   function exRow(e, hasLast) {
     const [cls, sym] = arrow(e.action);
-    const load = e.load_lbs ? "" : ` <span class="tbd">TBD</span>`;
+    if (e.action === "needs_prescription") {
+      return `<div class="ex"><div><div class="name">${esc(e.name)}</div><div class="slot">${esc(e.slot)}</div></div>
+        <div><div class="rx tbd">Needs a prescription</div></div><div class="arrow ${cls}">${sym}</div></div>`;
+    }
+    const load = e.load_lbs ? "" : ` <span class="tbd">bodyweight</span>`;
+    const rpe = e.target_rpe != null ? ` <span class="rpe">RPE ${esc(e.target_rpe)}</span>` : "";
+    const engine = e.engine ? `<div class="was">engine: ${esc(rx(e.engine))}</div>` : "";
+    const flag = e.no_history ? `<span class="flag">no history</span> ` : "";
+    const why = e.reason ? `<div class="why">${flag}${esc(e.reason)}</div>` : (flag ? `<div class="why">${flag}</div>` : "");
     let was = "";
     if (hasLast && e.last_week) {
       const lw = e.last_week;
@@ -130,10 +143,10 @@
     } else if (hasLast) {
       was = `<div class="was">new slot</div>`;
     }
-    return `<div class="ex" title="${esc(e.reason)}">
+    return `<div class="ex">
       <div><div class="name">${esc(e.name)}</div><div class="slot">${esc(e.slot)}</div></div>
-      <div><div class="rx">${esc(rx(e))}${e.load_lbs ? " lbs" : ""}${load}</div>${was}</div>
-      <div class="arrow ${cls}">${sym}</div></div>`;
+      <div><div class="rx">${esc(rx(e))}${e.load_lbs ? " lbs" : ""}${load}${rpe}</div>${was}${engine}</div>
+      <div class="arrow ${cls}">${sym}</div>${why}</div>`;
   }
 
   function dayCard(d, hasLast) {
@@ -152,7 +165,7 @@
 
   function actions() {
     const v = view;
-    if (v.stage !== "ready") return `<span class="msg">Still being built — Claude is finishing exercise picks and the coaching review.</span>`;
+    if (v.stage !== "ready") return `<span class="msg">Still being built: every exercise needs a prescription that passes the checks before it can be approved.</span>`;
     const needsPush = v.status === "draft" || v.unpushed_changes;
     if (!needsPush) return `<span class="msg up">✓ Approved and in sync with Hevy.</span>`;
     const label = v.status === "draft" ? "Approve & push to Hevy" : "Push changes to Hevy";

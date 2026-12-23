@@ -84,9 +84,12 @@ def test_a_week_from_plan_to_approval(db, hevy, set_today, monkeypatch):
         menu = json.loads(text(await call("prepare_week")))
         assert menu["rep_ranges"]["reps"] == [6, 12] and menu["exercise_evidence"] == {}
         picks = {d["day_of_week"]: {s["slot"]: s["options"][0]["template_id"] for s in d["slots"]} for d in menu["days"]}
-        coaching = json.loads(text(await call("choose_exercises", plan_id=menu["plan_id"], picks=picks)))
-        loads = {c["exercise_template_id"]: 52 for c in coaching["cold_start"]}
-        card = (await call("finalize_week", plan_id=menu["plan_id"], cold_start_loads=loads, trainer_notes="Go.")).structured_content
+        chosen = json.loads(text(await call("choose_exercises", plan_id=menu["plan_id"], picks=picks)))
+        week = [dict(day=i["day"], slot=i["slot"], template_id=i["template_id"], sets=3, reps=8, load_lbs=50,
+                     target_rpe=8, reason="test") for i in chosen["exercises"]]
+        bad = await client.call_tool("finalize_week", {"plan_id": menu["plan_id"], "prescriptions": week[1:]})
+        assert bad.is_error and '"rule": "missing"' in text(bad)
+        card = (await call("finalize_week", plan_id=menu["plan_id"], prescriptions=week, trainer_notes="Go.")).structured_content
         assert {e["load_lbs"] for d in card["days"] for e in d["exercises"]} == {50}
         assert hevy.calls == []
         approved = await call("approve_week", plan_id=menu["plan_id"], revision=card["revision"])

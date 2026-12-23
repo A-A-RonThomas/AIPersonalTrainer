@@ -25,6 +25,7 @@ from app.database import SessionLocal
 from app.garmin.adapter import GarminError
 from app.hevy.adapter import HevyClient
 from app.mcp_server.instructions import GOAL_BLURBS, INSTRUCTIONS
+from app.schemas import PrescriptionIn
 from app.services import health, planning
 from app.services.planning import PlanningError
 
@@ -141,45 +142,42 @@ def choose_exercises(plan_id: int, picks: dict[str, dict[str, str]]) -> str:
     """Set the exercise for every slot of every lifting day on a draft:
     picks = {"sunday": {"chest_compound": "<template_id>", ...}, ...}. Each template_id must be an
     enabled option for that slot (from prepare_week / list_slot_options). Rejects the whole call
-    with a list of problems if anything is off-menu. Returns the coaching menu for finalize_week."""
+    with a list of problems if anything is off-menu. Returns the exercises to prescribe, each with
+    the engine's reference suggestion; their evidence is in prepare_week's exercise_evidence."""
     with _db() as db:
         plan = planning.set_picks(db, planning.get_plan(db, plan_id), picks)
         return _json({
             "plan_id": plan.id,
-            **planning.coaching_menu(db, plan),
-            "next": "Call finalize_week with review choices, cold_start_loads, and trainer_notes.",
+            **planning.prescription_menu(db, plan),
+            "next": "Call finalize_week with one prescription per exercise, plus trainer_notes.",
         })
 
 
 def get_coaching_menu(plan_id: int) -> str:
-    """Current review candidates (engine-proposed progressions and holds with their pre-computed
-    more-conservative alternatives and rolling history) and unpriced cold-start exercises on a plan. Use after a
-    swap to see whether the new exercise needs a review choice or a starting load."""
+    """Every exercise on a plan with its current prescription (or that it needs one), the engine's
+    reference suggestion, whether it has usable history, and its evidence (sessions, RPE, e1RM,
+    notes). Use it after a swap, or whenever you need the evidence again."""
     with _db() as db:
-        return _json(planning.coaching_menu(db, planning.get_plan(db, plan_id)))
+        return _json(planning.prescription_menu(db, planning.get_plan(db, plan_id), evidence=True))
 
 
 def finalize_week(
     plan_id: int,
+    prescriptions: list[PrescriptionIn] | None = None,
     trainer_notes: str | None = None,
-    review: dict[str, str] | None = None,
-    cold_start_loads: dict[str, float] | None = None,
 ) -> CallToolResult:
-    """Apply the coaching layer and render the week for the user to approve.
+    """Submit the week's prescriptions and render the week for the user to approve.
 
-    review: {review_key: "accept" | "hold" | "deload"} — keys/alternatives from the coaching menu
-      (progressions offer hold/deload; holds offer deload, for pain/injury notes only).
-      Default for anything omitted is the engine's proposal.
-    cold_start_loads: {template_id: load_lbs} — only for cold-start exercises.
+    prescriptions: one entry per exercise: day, slot, template_id, sets, reps, load_lbs,
+      target_rpe and reason. Entries merge with earlier calls, so after a swap send just that
+      exercise. The whole week is checked at once: if anything fails, nothing is saved and every
+      error comes back as {day, slot, rule, submitted, allowed, message}. Fix them all and resubmit.
     trainer_notes: 3-5 sentence trainer-voice summary of the week's changes.
-    Merges with earlier calls, so it can be called again to revise any piece."""
+    You cannot approve the week or push it to Hevy; only the user's click on the card does."""
     with _db() as db:
-        plan = planning.set_coaching(db, planning.get_plan(db, plan_id), review, cold_start_loads, trainer_notes)
-        cold_left = [c["name"] for c in planning.coaching_menu(db, plan)["cold_start"] if c["current_load_lbs"] is None]
-        lead = "Week rendered. The user approves it with the Approve button on the card."
-        if cold_left:
-            lead += f" Still unpriced (load TBD): {', '.join(cold_left)}."
-        return _week_result(db, plan, lead)
+        entries = [e.model_dump() if isinstance(e, PrescriptionIn) else e for e in prescriptions or []]
+        plan = planning.set_prescriptions(db, planning.get_plan(db, plan_id), entries, trainer_notes)
+        return _week_result(db, plan, "Week rendered. The user approves it with the Approve button on the card.")
 
 
 # ------------------------------------------------------------------ #
@@ -217,19 +215,20 @@ def list_slot_options(slot: str) -> str:
 
 def swap_exercise(plan_id: int, day_of_week: str, slot: str, template_id: str) -> str:
     """Replace the exercise in one slot on one day with another enabled option for that slot.
-    Sets/reps/load are recomputed by the engine for the new exercise. Doesn't redraw the card —
-    call show_week once after finishing a batch of edits."""
+    The new exercise has no prescription until finalize_week gives it one, and the week can't be
+    approved until then. Doesn't redraw the card: finish the edits, then call finalize_week with the
+    new prescriptions (it redraws), or show_week if no swap needs one."""
     with _db() as db:
         plan = planning.swap_exercise(db, planning.get_plan(db, plan_id), day_of_week, slot, template_id)
-        menu = planning.coaching_menu(db, plan)
-        new = [ex for d in plan.plan_json["days"] if d["day_of_week"] == day_of_week.lower()
-               for ex in d["exercises"] if ex["slot"] == slot][0]
-        follow = []
-        if new["exercise_template_id"] in menu["review"] or slot in menu["review"]:
-            follow.append("it has a progression under review (default accept)")
-        if any(c["exercise_template_id"] == template_id and c["current_load_lbs"] is None for c in menu["cold_start"]):
-            follow.append("it's cold-start and needs a starting load via finalize_week")
-        return f"Swapped {day_of_week} {slot} to {new['name']}." + (f" Note: {'; '.join(follow)}." if follow else "")
+        menu = planning.prescription_menu(db, plan, evidence=True)
+        item = next(i for i in menu["exercises"] if i["day"] == day_of_week.lower() and i["slot"] == slot)
+        if not item.get("needs_prescription"):
+            return f"{day_of_week} {slot} is already {item['name']}; nothing changed."
+        return _json({
+            "swapped": f"{day_of_week} {slot} is now {item['name']}. It needs a prescription: send it to finalize_week.",
+            "exercise": item,
+            "evidence": menu["exercise_evidence"].get(template_id, "no history in the last 8 weeks"),
+        })
 
 
 def move_workout(plan_id: int, from_day: str, to_day: str) -> str:
@@ -295,7 +294,11 @@ def approve_week(plan_id: int, revision: str) -> CallToolResult:
     current state, so an outdated card can't push something other than what it shows."""
     with _db() as db:
         plan = planning.approve_and_push(db, HevyClient(settings.hevy_api_key), planning.get_plan(db, plan_id), revision)
-        return _week_result(db, plan, "Approved and pushed to Hevy by the user.")
+        lead = "Approved and pushed to Hevy by the user."
+        if replaced := plan.plan_json.get("_replaced_plans"):
+            lead += (f" It replaces plan(s) {', '.join(map(str, replaced))} for the same week; their routines are still in "
+                     "Hevy until the user deletes them by hand.")
+        return _week_result(db, plan, lead)
 
 
 def switch_workout(plan_id: int, day_of_week: str, version: str, revision: str) -> CallToolResult:
@@ -343,7 +346,8 @@ def plan_next_week(profile: str = "", notes: str = "") -> str:
     return (
         f"Plan my next training week {who} using the personal-trainer tools. "
         f"My notes for this week: {notes.strip() or 'none'}. "
-        "Follow the weekly flow: prepare_week, choose_exercises, then finalize_week to draw the card. "
+        "Follow the weekly flow: prepare_week, choose_exercises, then finalize_week with a prescription for every "
+        "exercise to draw the card. "
         "Don't ask me anything else unless a tool requires it."
     )
 

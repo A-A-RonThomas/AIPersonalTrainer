@@ -205,15 +205,32 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now personal-trainer
 ```
 
-Update:
+Update (back up first; a migration can change data):
 
 ```bash
 cd ~/AIPersonalTrainer
+set -a; . ./.env; set +a              # loads DATABASE_URL for pg_dump
+pg_dump -Fc "$DATABASE_URL" > ~/trainer-backup-$(date +%F-%H%M).dump
 git pull
 venv/bin/pip install -r requirements.txt
 venv/bin/alembic upgrade head
 sudo systemctl restart personal-trainer
 ```
+
+To test a branch before merging it, use `git fetch && git checkout <branch>` in place of `git pull`.
+
+Roll back to the backup and the code it matched:
+
+```bash
+cd ~/AIPersonalTrainer
+set -a; . ./.env; set +a
+sudo systemctl stop personal-trainer
+git checkout main                     # or the commit you were on
+pg_restore --clean --if-exists -d "$DATABASE_URL" ~/trainer-backup-<date>.dump
+sudo systemctl start personal-trainer
+```
+
+Restoring the backup undoes data changes the code made too, such as the one-time Hevy backfill, so use it rather than `alembic downgrade` alone.
 
 `/mcp` rejects requests whose Host header isn't localhost (DNS-rebinding protection). To reach it over Tailscale, list the hostnames in `.env`:
 

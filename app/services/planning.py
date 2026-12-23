@@ -2,18 +2,18 @@
 Deterministic plan building, shared by the MCP tools and the web routes.
 
 A draft plan is built in steps, each driven by one MCP tool call:
-  1. prepare_week  -> sync Hevy, create a draft holding only the day skeleton
-  2. set_picks     -> Claude's exercise choice per (day, slot), validated against the enabled pool
-  3. set_coaching  -> Claude's bounded review choices, cold-start loads, trainer notes
+  1. prepare_week       -> sync Hevy, create a draft holding only the day skeleton
+  2. set_picks          -> Claude's exercise choice per (day, slot), validated against the enabled pool
+  3. set_prescriptions  -> Claude's sets, reps, load, target RPE and reason for every exercise, and trainer notes
 
-Claude's inputs are stored verbatim in plan_json under underscore keys (_picks are
-the exercises themselves; _review, _cold_start_loads) and every set prescription is
-re-derived from them by rebuild() — so nothing Claude sends is ever written into a
-set directly. Each input is checked against a menu the engine built:
-  - picks must be an enabled template_id classified into that slot
-  - review choices must be "accept" or a key of that exercise's pre-computed alternatives
-  - cold-start loads are only accepted for exercises the engine left unpriced
+Claude's prescription for an exercise is stored verbatim on it as "_prescription", and its sets are
+derived from that by rebuild(). The week is checked as a whole before anything is saved: every
+error comes back at once, nothing is changed silently, and a plan is approvable only once every
+exercise has a prescription that passed. The engine's own decision is kept beside it ("_engine")
+as a reference. Nothing reaches Hevy until the user approves the card.
 """
+
+import json
 
 import re
 from collections import defaultdict
@@ -39,11 +39,28 @@ SYNC_WEEKS = EVIDENCE_WEEKS + 1
 NOTE_CHARS = 200
 ROUTINE_TITLE_WEEK = re.compile(r"^W(\d+) ")  # "W18 Lower — Dec 8", as titled by the Hevy adapter
 TITLE_MATCH_DAYS = 14  # how far from its plan's start a workout's title week is still believed
-COLD_START_LOAD_MAX = 1000  # sanity cap on a Claude-inferred starting load
+# Statuses of plans that were pushed to Hevy, so sessions logged from them are scored against them.
+# Approving a re-plan of a week marks the plan it replaces "superseded"; only one plan per week is approved.
+PUSHED = ("approved", "superseded")
+# Sanity bounds on a prescription's numbers: (low, high, whole numbers only).
+PRESCRIPTION_BOUNDS = {"sets": (1, 10, True), "reps": (1, 50, True), "load_lbs": (0, 1500, False), "target_rpe": (5, 10, False)}
+REASON_CHARS = 300
 
 
 class PlanningError(ValueError):
     """A request the engine refuses — returned to Claude as a tool error so it can correct itself."""
+
+
+class PrescriptionError(PlanningError):
+    """A week of prescriptions that didn't pass. Carries every error, each as
+    {day, slot, rule, submitted, allowed, message}."""
+
+    def __init__(self, errors: list[dict]):
+        self.errors = errors
+        super().__init__(
+            f"Rejected, nothing saved: {len(errors)} error(s). Fix every one and call finalize_week again.\n"
+            + json.dumps(errors, indent=1, default=str)
+        )
 
 
 # ------------------------------------------------------------------ #
@@ -66,10 +83,13 @@ def get_plan(db: Session, plan_id: int | None = None) -> WeeklyPlan:
 
 
 def previous_approved(db: Session, plan: WeeklyPlan) -> WeeklyPlan | None:
-    return db.query(WeeklyPlan).filter(
-        WeeklyPlan.week_number == plan.week_number - 1,
-        WeeklyPlan.status == "approved",
-    ).first()
+    """The approved week before this one."""
+    return (
+        db.query(WeeklyPlan)
+        .filter(WeeklyPlan.status == "approved", WeeklyPlan.start_date < plan.start_date)
+        .order_by(desc(WeeklyPlan.start_date), desc(WeeklyPlan.id))
+        .first()
+    )
 
 
 def resolve_start(db: Session, start_date: date | None = None) -> date:
@@ -113,7 +133,7 @@ def prescriptions_for(db: Session) -> Prescriptions:
     """{(week_number, template_id): (prescribed reps, load, goal)} from approved plans — the rep target each
     logged session is scored against (Hevy records only what was actually done)."""
     rx: Prescriptions = {}
-    for p in db.query(WeeklyPlan).filter(WeeklyPlan.status == "approved"):
+    for p in db.query(WeeklyPlan).filter(WeeklyPlan.status.in_(PUSHED)):
         for d in p.plan_json.get("days", []):
             for ex in d.get("exercises", []):
                 if ex.get("sets") and ex["sets"][0].get("reps"):
@@ -125,7 +145,7 @@ def prescriptions_for(db: Session) -> Prescriptions:
 def planned_by_week(db: Session) -> dict[tuple[int, str], str]:
     """{(week_number, template_id): "3x7 @ 185"} from approved plans."""
     planned: dict[tuple[int, str], str] = {}
-    for p in db.query(WeeklyPlan).filter(WeeklyPlan.status == "approved").order_by(WeeklyPlan.id):
+    for p in db.query(WeeklyPlan).filter(WeeklyPlan.status.in_(PUSHED)).order_by(WeeklyPlan.id):
         for d in p.plan_json.get("days", []):
             for ex in d.get("exercises", []):
                 sets = ex.get("_full_sets") or ex.get("sets") or []
@@ -202,10 +222,12 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int | None =
     the whole account, which also refreshes rows stored before set types and RPE were kept."""
     cutoff = date.today() - timedelta(weeks=weeks_back) if weeks_back is not None else date.min
 
-    plans = db.query(WeeklyPlan).filter(WeeklyPlan.status == "approved").order_by(
+    pushed = db.query(WeeklyPlan).filter(WeeklyPlan.status.in_(PUSHED)).order_by(
         WeeklyPlan.start_date, WeeklyPlan.week_number,
     ).all()
-    starts = {p.week_number: p.start_date for p in plans}
+    # A superseded plan's routines may still have been used, so its title still counts.
+    starts = {p.week_number: p.start_date for p in pushed}
+    plans = [p for p in pushed if p.status == "approved"]
 
     def _week_num(d: date, title: str) -> int:
         """Workouts are scored against the plan they were done from. The title says which, and
@@ -376,7 +398,7 @@ def rep_ranges(goal: str) -> dict:
     return {"goal": goal, "reps": [scheme.rep_min, scheme.rep_max], "max_sets": scheme.max_sets}
 
 
-def exercise_evidence(db: Session, plan: WeeklyPlan) -> dict[str, dict]:
+def exercise_evidence(db: Session, plan: WeeklyPlan, only: set[str] | None = None) -> dict[str, dict]:
     """{template_id: evidence} for every enabled option on this plan's lifting days that was trained in
     the last EVIDENCE_WEEKS: sessions newest first (planned vs done, RPE, session e1RM), current e1RM
     with confidence and trend, the user's notes, and the engine's suggestion, which is a reference only.
@@ -384,6 +406,8 @@ def exercise_evidence(db: Session, plan: WeeklyPlan) -> dict[str, dict]:
     pool = enabled_pool(db)
     slots = {s.key for day in lifting_days(plan.plan_json) for s in DAY_TYPE_SLOTS[day["type"]]}
     names = {o["template_id"]: o["name"] for slot in slots for o in pool.get(slot, [])}
+    if only is not None:
+        names = {tid: name for tid, name in names.items() if tid in only}
     equipment = {t.template_id: t.equipment for t in db.query(ExerciseTemplate)}
     since = plan.start_date - timedelta(weeks=EVIDENCE_WEEKS)
     rows: dict[str, list[ExerciseHistory]] = defaultdict(list)
@@ -433,16 +457,8 @@ def exercise_evidence(db: Session, plan: WeeklyPlan) -> dict[str, dict]:
 # Rebuild: derive every set from stored inputs                         #
 # ------------------------------------------------------------------ #
 
-def _cold_start_sets(slot: str, goal: str) -> list[dict]:
-    """Bottom of the active scheme's rep band, load 0 (unpriced)."""
-    is_compound = slot.endswith("_compound") or slot in ("hip_hinge", "vertical_pull", "horizontal_pull")
-    n = 3 if (goal == "hypertrophy" or is_compound) else 2
-    rep_min = get_scheme(goal).rep_min
-    return [{"set_number": i + 1, "reps": rep_min, "load_lbs": 0, "rpe_target": 8} for i in range(n)]
-
-
 class EvalContext:
-    """The engine's decisions for this plan's week, with Claude's review overrides applied."""
+    """The engine's decisions for this plan's week — a reference shown beside Claude's prescriptions."""
 
     def __init__(self, db: Session, plan_json: dict):
         self.history = history_for(db, plan_json["week_number"])
@@ -453,43 +469,37 @@ class EvalContext:
             self.slot_source[h.slot] = h.exercise_template_id
         self.goal = plan_json["goal"]
         self.prescriptions = prescriptions_for(db)
-        self.id_map, self.slot_map, self.id_alts, self.slot_alts = build_eval_map(
-            self.history, self.goal, self.prescriptions,
-        )
-        for key, choice in (plan_json.get("_review") or {}).items():
-            alts = self.id_alts.get(key) or self.slot_alts.get(key) or {}
-            picked = alts.get(choice)
-            if picked is None:
-                continue
-            # The alternatives' reasons already start with "coach review ...".
-            overridden = ProgressionDecision(
-                picked.action, picked.new_load_lbs, picked.new_reps, picked.new_sets, picked.reason,
-            )
-            if key in self.id_alts:
-                self.id_map[key] = overridden
-            else:
-                self.slot_map[key] = overridden
+        self.id_map, self.slot_map, _, _ = build_eval_map(self.history, self.goal, self.prescriptions)
 
     def borrows_from_slot(self, tid: str, slot: str) -> bool:
         """An exercise with no history of its own takes the weight of the slot's last exercise only
         when both use the same equipment. Cable crunch weight on a hanging knee raise, or cable
-        fly weight on dumbbells, is wrong; those start fresh instead (cold start)."""
+        fly weight on dumbbells, is wrong; those get no engine suggestion instead."""
         source = self.slot_source.get(slot)
         mine = self.equipment.get(tid)
         return bool(source and mine and mine != "none" and self.equipment.get(source) == mine)
-
-    def review_key(self, tid: str, slot: str) -> str | None:
-        """Key under which this exercise's progression can be reviewed, mirroring decision() precedence."""
-        if self.id_map.get(tid) is not None:
-            return tid if tid in self.id_alts else None
-        if not self.borrows_from_slot(tid, slot):
-            return None
-        return slot if slot in self.slot_alts else None
 
     def decision(self, tid: str, slot: str) -> ProgressionDecision | None:
         if self.id_map.get(tid) is not None:
             return self.id_map[tid]
         return self.slot_map.get(slot) if self.borrows_from_slot(tid, slot) else None
+
+
+def legacy_prescription(ex: dict) -> dict | None:
+    """Plans made before Claude prescribed carry engine-built sets; read them as that exercise's prescription."""
+    full = ex.get("_full_sets") or ex.get("sets") or []
+    if not full:
+        return None
+    first = full[0]
+    reason = (ex.get("_progression") or {}).get("reason") or ("starting load inferred" if ex.get("_cold_start") else "carried over")
+    return {
+        "sets": len(full), "reps": first.get("reps") or 0, "load_lbs": first.get("load_lbs") or 0,
+        "target_rpe": first.get("rpe_target") or 8, "reason": reason,
+    }
+
+
+def prescription_of(ex: dict) -> dict | None:
+    return ex.get("_prescription") or (None if "_prescription" in ex else legacy_prescription(ex))
 
 
 def _assign_supersets(day: dict) -> None:
@@ -524,33 +534,44 @@ def _apply_easing(day: dict) -> None:
 
 
 def rebuild(db: Session, plan_json: dict) -> EvalContext:
-    """Recompute every set prescription from the engine + stored Claude inputs. Mutates plan_json."""
+    """Derive every exercise's sets from its stored prescription (none yet: no sets) and refresh
+    the engine's reference decision beside it. Mutates plan_json."""
     ctx = EvalContext(db, plan_json)
-    loads = plan_json.get("_cold_start_loads") or {}
+    plan_json.pop("_review", None)
+    plan_json.pop("_cold_start_loads", None)
     for day in plan_json["days"]:
         if day["type"] not in DAY_TYPE_SLOTS:
             day["exercises"] = []
             continue
         for ex in day["exercises"]:
-            tid, slot = ex["exercise_template_id"], ex["slot"]
-            d = ctx.decision(tid, slot)
+            ex["_prescription"] = prescription_of(ex)
             ex.pop("_progression", None)
             ex.pop("_cold_start", None)
-            if d and d.new_load_lbs > 0:
-                ex["sets"] = [
-                    {"set_number": i + 1, "reps": d.new_reps, "load_lbs": d.new_load_lbs, "rpe_target": 8}
-                    for i in range(d.new_sets)
-                ]
-                ex["_progression"] = {"action": d.action, "reason": d.reason}
-            else:
-                ex["sets"] = _cold_start_sets(slot, plan_json["goal"])
-                ex["_cold_start"] = True
-                if tid in loads:
-                    for s in ex["sets"]:
-                        s["load_lbs"] = loads[tid]
+            rx = ex["_prescription"]
+            ex["sets"] = [
+                {"set_number": i + 1, "reps": rx["reps"], "load_lbs": rx["load_lbs"], "rpe_target": rx["target_rpe"]}
+                for i in range(rx["sets"])
+            ] if rx else []
+            d = ctx.decision(ex["exercise_template_id"], ex["slot"])
+            ex["_engine"] = {
+                "sets": d.new_sets, "reps": d.new_reps, "load_lbs": d.new_load_lbs, "action": d.action, "reason": d.reason,
+            } if d else None
         _apply_easing(day)
         _assign_supersets(day)
     return ctx
+
+
+def _editable(plan: WeeklyPlan) -> None:
+    if plan.status == "superseded":
+        raise PlanningError(f"Plan {plan.id} was replaced by a later plan for the same week and can't be changed.")
+
+
+def _set_stage(plan_json: dict) -> None:
+    """ready once every exercise has a prescription; prescribe until then."""
+    gen = plan_json.setdefault("_generation", {})
+    if gen.get("stage") != "select":
+        done = all(ex.get("_prescription") for d in lifting_days(plan_json) for ex in d["exercises"])
+        gen["stage"] = "ready" if done else "prescribe"
 
 
 def _save(db: Session, plan: WeeklyPlan, plan_json: dict) -> None:
@@ -578,6 +599,9 @@ def set_picks(db: Session, plan: WeeklyPlan, picks: dict[str, dict[str, str]]) -
     pool = enabled_pool(db)
     by_id = {o["template_id"]: (slot, o["name"]) for slot, opts in pool.items() for o in opts}
     plan_json = _copy(plan)
+    # Picking again keeps a prescription where the exercise didn't change.
+    kept = {(d["day_of_week"], e["slot"], e["exercise_template_id"]): e.get("_prescription")
+            for d in lifting_days(plan_json) for e in d["exercises"]}
 
     errors = []
     for day in lifting_days(plan_json):
@@ -594,7 +618,8 @@ def set_picks(db: Session, plan: WeeklyPlan, picks: dict[str, dict[str, str]]) -
             if not hit or hit[0] != s.key:
                 errors.append(f"{dow}/{s.key}: {tid!r} is not an enabled option for that slot")
                 continue
-            exercises.append({"slot": s.key, "exercise_template_id": tid, "name": hit[1], "sets": []})
+            exercises.append({"slot": s.key, "exercise_template_id": tid, "name": hit[1], "sets": [],
+                              "_prescription": kept.get((dow, s.key, tid))})
         for extra in day_picks:
             errors.append(f"{dow}: {extra!r} is not a slot on a {day['type']} day")
         if not exercises:
@@ -606,134 +631,120 @@ def set_picks(db: Session, plan: WeeklyPlan, picks: dict[str, dict[str, str]]) -
     if errors:
         raise PlanningError("Picks rejected, nothing saved:\n- " + "\n- ".join(errors))
 
-    plan_json["_review"] = {}
-    plan_json["_cold_start_loads"] = {}
-    plan_json["_generation"]["stage"] = "coaching"
+    plan_json["_generation"]["stage"] = "prescribe"
     rebuild(db, plan_json)
+    _set_stage(plan_json)
     _save(db, plan, plan_json)
     return plan
 
 
-def coaching_menu(db: Session, plan: WeeklyPlan) -> dict:
-    """Review candidates (engine progressions + pre-computed alternatives + rolling history)
-    and unpriced cold-start exercises (with same-day priced loads for ratio inference)."""
-    ctx = EvalContext(db, plan.plan_json)
-    engine_id_map, engine_slot_map, _, _ = build_eval_map(ctx.history, ctx.goal, ctx.prescriptions)
-    by_id: dict[str, list] = defaultdict(list)
-    by_slot: dict[str, list] = defaultdict(list)
-    for h in ctx.history:
-        by_id[h.exercise_template_id].append(h)
-        by_slot[h.slot].append(h)
+def trained_recently(db: Session, plan: WeeklyPlan) -> set[str]:
+    """Template ids with a session in the evidence window. Anything else has no usable history."""
+    since = plan.start_date - timedelta(weeks=EVIDENCE_WEEKS)
+    return {tid for (tid,) in db.query(ExerciseHistory.exercise_template_id).filter(ExerciseHistory.workout_date >= since)}
 
-    def _sessions(rows: list) -> list[dict]:
-        return [
-            {"week": r.week_number, "date": r.workout_date.isoformat(), "exercise": r.exercise_name, "sets": r.sets_data}
-            for r in sorted(rows, key=lambda r: (r.week_number, r.workout_date))
-        ]
-    # Rolling history shows the target each session was scored against, so review can see misses.
-    def _with_targets(rows: list) -> list[dict]:
-        out = _sessions(rows)
-        for item, r in zip(out, sorted(rows, key=lambda r: (r.week_number, r.workout_date))):
-            item["target_reps"] = planned_reps(r, ctx.prescriptions)
-        return out
 
-    reviewed = plan.plan_json.get("_review") or {}
-    review, cold = {}, []
+def prescription_menu(db: Session, plan: WeeklyPlan, evidence: bool = False) -> dict:
+    """Every exercise on the plan: its current prescription (or that it needs one), the engine's
+    reference suggestion, and whether it has usable history. evidence=True adds exercise_evidence
+    for the plan's exercises."""
+    recent = trained_recently(db, plan)
+    items = []
     for day in lifting_days(plan.plan_json):
-        priced = [
-            {"name": e["name"], "slot": e["slot"], "load_lbs": e["sets"][0]["load_lbs"]}
-            for e in day["exercises"] if not e.get("_cold_start")
-        ]
         for ex in day["exercises"]:
-            tid, slot = ex["exercise_template_id"], ex["slot"]
-            key = ctx.review_key(tid, slot)
-            if key and key not in review:
-                alts = ctx.id_alts.get(key) or ctx.slot_alts.get(key)
-                # Show the engine's own proposal, not an already-applied override.
-                proposal = (engine_id_map if key == tid else engine_slot_map)[key]
-                review[key] = {
-                    "exercise": ex["name"],
-                    "engine_proposes": {"action": proposal.action, "reason": proposal.reason},
-                    "alternatives": {k: {"action": v.action, "reason": v.reason} for k, v in alts.items()},
-                    "current_choice": reviewed.get(key, "accept"),
-                    "rolling_history": _with_targets(by_id[key] if key == tid else by_slot[key]),
-                }
-            if ex.get("_cold_start"):
-                cold.append({
-                    "exercise_template_id": tid,
-                    "name": ex["name"],
-                    "slot": slot,
-                    "day_of_week": day["day_of_week"],
-                    "same_day_priced_loads": priced,
-                    "slot_history": _sessions(by_slot[slot])[-4:],
-                    "current_load_lbs": (plan.plan_json.get("_cold_start_loads") or {}).get(tid),
-                })
-    return {"review": review, "cold_start": cold}
+            tid = ex["exercise_template_id"]
+            item = {"day": day["day_of_week"], "slot": ex["slot"], "template_id": tid, "name": ex["name"]}
+            if tid not in recent:
+                item["no_history"] = True
+            if ex.get("_engine"):
+                item["engine_suggestion"] = {"reference_only": True, **ex["_engine"]}
+            rx = prescription_of(ex)
+            item.update({"current": rx} if rx else {"needs_prescription": True})
+            items.append(item)
+    out = {"goal": plan.goal, "rep_ranges": rep_ranges(plan.goal), "exercises": items}
+    if evidence:
+        out["exercise_evidence"] = exercise_evidence(db, plan, {i["template_id"] for i in items})
+    return out
 
 
 # ------------------------------------------------------------------ #
-# Step 3: coaching                                                     #
+# Step 3: prescriptions                                                #
 # ------------------------------------------------------------------ #
 
-def set_coaching(
-    db: Session,
-    plan: WeeklyPlan,
-    review: dict[str, str] | None,
-    cold_start_loads: dict[str, int] | None,
-    trainer_notes: str | None,
-) -> WeeklyPlan:
-    """Merge Claude's review choices / cold-start loads / notes into the plan. Callable repeatedly."""
+def _error(day: str, slot: str, rule: str, submitted, allowed, message: str) -> dict:
+    return {"day": day, "slot": slot, "rule": rule, "submitted": submitted, "allowed": allowed, "message": message}
+
+
+def _parse_prescription(entry: dict, day: str, slot: str) -> tuple[dict, list[dict]]:
+    """An entry's numbers and reason, or the errors in them. Values are never adjusted."""
+    rx, errors = {}, []
+    for field, (low, high, whole) in PRESCRIPTION_BOUNDS.items():
+        value = entry.get(field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            errors.append(_error(day, slot, "invalid_value", value, "a number", f"{field} must be a number."))
+            continue
+        if whole and value != int(value):
+            errors.append(_error(day, slot, "invalid_value", value, "a whole number", f"{field} must be a whole number."))
+            continue
+        if field == "target_rpe" and value * 2 != int(value * 2):
+            errors.append(_error(day, slot, "invalid_value", value, "steps of 0.5", "target_rpe goes in steps of 0.5."))
+            continue
+        if not low <= value <= high:
+            errors.append(_error(day, slot, "out_of_bounds", value, [low, high], f"{field} must be from {low} to {high}."))
+            continue
+        rx[field] = int(value) if whole else value
+    reason = entry.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        errors.append(_error(day, slot, "missing_reason", reason, "a sentence", "Every prescription needs a reason."))
+    elif len(reason.strip()) > REASON_CHARS:
+        errors.append(_error(day, slot, "reason_too_long", len(reason.strip()), REASON_CHARS, f"Keep the reason under {REASON_CHARS} characters."))
+    else:
+        rx["reason"] = reason.strip()
+    return rx, errors
+
+
+def set_prescriptions(db: Session, plan: WeeklyPlan, entries: list[dict] | None, trainer_notes: str | None) -> WeeklyPlan:
+    """Merge Claude's prescriptions into the plan, then check the whole week: every exercise must end up
+    with exactly one valid prescription. Any error rejects the call with all of them, and nothing is saved."""
+    _editable(plan)
     plan_json = _copy(plan)
     if plan_json.get("_generation", {}).get("stage") == "select":
         raise PlanningError("Pick exercises first (choose_exercises).")
-    ctx = rebuild(db, plan_json)
-    errors = []
+    planned = {(d["day_of_week"], e["slot"]): e for d in lifting_days(plan_json) for e in d["exercises"]}
+    errors, staged = [], {}
 
-    stored_review = dict(plan_json.get("_review") or {})
-    allowed_review = {}
-    cold_ids = set()
-    for day in lifting_days(plan_json):
-        for ex in day["exercises"]:
-            key = ctx.review_key(ex["exercise_template_id"], ex["slot"])
-            if key:
-                allowed_review[key] = set((ctx.id_alts.get(key) or ctx.slot_alts.get(key)).keys())
-            if ex.get("_cold_start"):
-                cold_ids.add(ex["exercise_template_id"])
-
-    for key, choice in (review or {}).items():
-        if key not in allowed_review:
-            errors.append(f"review {key!r}: not under review (the engine already deloaded/transitioned it, or it's not on the plan)")
-        elif choice == "accept":
-            stored_review.pop(key, None)
-        elif choice in allowed_review[key]:
-            stored_review[key] = choice
-        else:
-            errors.append(f"review {key!r}: {choice!r} must be 'accept' or one of {sorted(allowed_review[key])}")
-
-    stored_loads = dict(plan_json.get("_cold_start_loads") or {})
-    for tid, load in (cold_start_loads or {}).items():
-        if tid not in cold_ids:
-            errors.append(f"load {tid!r}: the engine already priced this exercise from history (or it's not on the plan) — loads are only accepted for cold-start exercises")
+    for entry in entries or []:
+        day, slot = str(entry.get("day") or "").strip().lower(), str(entry.get("slot") or "")
+        ex = planned.get((day, slot))
+        if ex is None:
+            errors.append(_error(day, slot, "unknown_slot", f"{day}/{slot}", sorted(f"{d}/{s}" for d, s in planned),
+                                 f"{day} {slot} is not an exercise on this plan."))
             continue
-        try:
-            value = round5(float(load))
-        except (TypeError, ValueError):
-            errors.append(f"load {tid!r}: {load!r} is not a number")
+        if (day, slot) in staged:
+            errors.append(_error(day, slot, "duplicate", f"{day}/{slot}", "one entry per exercise",
+                                 f"{day} {slot} has more than one entry."))
             continue
-        if not 0 <= value <= COLD_START_LOAD_MAX:
-            errors.append(f"load {tid!r}: {value} lbs is outside 0–{COLD_START_LOAD_MAX}")
+        staged[(day, slot)] = None
+        if entry.get("template_id") != ex["exercise_template_id"]:
+            errors.append(_error(day, slot, "exercise_mismatch", entry.get("template_id"), ex["exercise_template_id"],
+                                 f"{day} {slot} is {ex['name']}. To change the exercise, use swap_exercise."))
             continue
-        stored_loads[tid] = value
+        rx, problems = _parse_prescription(entry, day, slot)
+        errors.extend(problems)
+        staged[(day, slot)] = rx if not problems else None
 
+    for (day, slot), ex in planned.items():
+        if (day, slot) not in staged and not prescription_of(ex):
+            errors.append(_error(day, slot, "missing", None, "one entry", f"{day} {slot} ({ex['name']}) needs a prescription."))
     if errors:
-        raise PlanningError("Rejected, nothing saved:\n- " + "\n- ".join(errors))
+        raise PrescriptionError(errors)
 
-    plan_json["_review"] = stored_review
-    plan_json["_cold_start_loads"] = stored_loads
+    for key, rx in staged.items():
+        planned[key]["_prescription"] = rx
     if trainer_notes is not None:
         plan.trainer_notes = trainer_notes.strip()
-    plan_json.setdefault("_generation", {})["stage"] = "ready"
     rebuild(db, plan_json)
+    _set_stage(plan_json)
     _save(db, plan, plan_json)
     return plan
 
@@ -743,6 +754,8 @@ def set_coaching(
 # ------------------------------------------------------------------ #
 
 def swap_exercise(db: Session, plan: WeeklyPlan, day_of_week: str, slot: str, template_id: str) -> WeeklyPlan:
+    """The swapped-in exercise has no prescription until finalize_week gives it one that passes."""
+    _editable(plan)
     plan_json = _copy(plan)
     day = next((d for d in lifting_days(plan_json) if d["day_of_week"] == day_of_week.lower()), None)
     if not day:
@@ -753,14 +766,17 @@ def swap_exercise(db: Session, plan: WeeklyPlan, day_of_week: str, slot: str, te
     option = next((o for o in enabled_pool(db).get(slot, []) if o["template_id"] == template_id), None)
     if not option:
         raise PlanningError(f"{template_id!r} is not an enabled {slot} option — use list_slot_options.")
-    ex.update(exercise_template_id=template_id, name=option["name"])
+    if ex["exercise_template_id"] != template_id:
+        ex.update(exercise_template_id=template_id, name=option["name"], _prescription=None)
     rebuild(db, plan_json)
+    _set_stage(plan_json)
     _save(db, plan, plan_json)
     return plan
 
 
 def move_workout(db: Session, plan: WeeklyPlan, from_day: str, to_day: str) -> WeeklyPlan:
-    """Swap the full contents (type + exercises) of two days."""
+    """Swap the full contents (type + exercises) of two days. Prescriptions move with their exercises."""
+    _editable(plan)
     plan_json = _copy(plan)
     days = {d["day_of_week"]: d for d in plan_json["days"]}
     a, b = days.get(from_day.lower()), days.get(to_day.lower())
@@ -784,8 +800,12 @@ def _validate_pushable(plan_json: dict) -> None:
     empty = [f"{d['day_of_week']} ({d['type']})" for d in lifting_days(plan_json) if not d.get("exercises")]
     if empty:
         raise PlanningError(f"Day(s) with no exercises: {', '.join(empty)} — Hevy rejects empty routines.")
+    missing = [f"{d['day_of_week']} {e['slot']} ({e['name']})" for d in lifting_days(plan_json) for e in d["exercises"]
+               if not prescription_of(e)]
+    if missing:
+        raise PlanningError(f"Needs a prescription first: {', '.join(missing)}.")
     if plan_json.get("_generation", {}).get("stage") not in (None, "ready"):
-        raise PlanningError("Plan isn't finished — exercises and coaching review must be submitted first.")
+        raise PlanningError("Plan isn't finished — exercises and prescriptions must be submitted first.")
 
 
 def _routine_id(result: dict) -> str | None:
@@ -814,6 +834,7 @@ def approve_and_push(db: Session, hevy: HevyClient, plan: WeeklyPlan, revision: 
     rendering of the plan, whose revision must still match what's stored."""
     if revision != plan_revision(plan):
         raise PlanningError("This card is out of date — the plan changed after it was drawn. Approve from the newest card.")
+    _editable(plan)
     plan_json = _copy(plan)
     _validate_pushable(plan_json)
 
@@ -835,6 +856,15 @@ def approve_and_push(db: Session, hevy: HevyClient, plan: WeeklyPlan, revision: 
     plan_json.pop("_unpushed_changes", None)
 
     if plan.status == "draft":
+        # One approved plan per week: a re-plan replaces the one before it. Its Hevy routines stay
+        # until the user deletes them (the API can't).
+        replaced = db.query(WeeklyPlan).filter(
+            WeeklyPlan.status == "approved", WeeklyPlan.start_date == plan.start_date, WeeklyPlan.id != plan.id,
+        ).all()
+        for old in replaced:
+            old.status = "superseded"
+        if replaced:
+            plan_json["_replaced_plans"] = [old.id for old in replaced]
         plan.status = "approved"
         plan.approved_at = datetime.utcnow()
         state = get_state(db)
@@ -871,6 +901,8 @@ def day_options(plan: WeeklyPlan, day_of_week: str) -> dict:
     exercises = []
     for ex in day.get("exercises", []):
         full = ex.get("_full_sets") or ex["sets"]
+        if not full:
+            continue
         exercises.append({
             "name": ex["name"], "reps": full[0]["reps"], "load_lbs": full[0]["load_lbs"],
             "planned_sets": len(full), "lighter_sets": len(lighter_sets(full)),
@@ -928,6 +960,18 @@ def _rx(ex: dict) -> dict:
     return {"sets": len(sets), "reps": sets[0]["reps"] if sets else None, "load_lbs": sets[0]["load_lbs"] if sets else None}
 
 
+def _change(rx: dict | None, last: dict | None, name: str) -> str:
+    """Direction vs last week's exercise in the slot: weight first, then reps, then sets."""
+    if not rx:
+        return "needs_prescription"
+    if not last or last["name"] != name:
+        return "new"
+    for now, before in ((rx["load_lbs"], last["load_lbs"] or 0), (rx["reps"], last["reps"] or 0), (rx["sets"], last["sets"])):
+        if now != before:
+            return "up" if now > before else "down"
+    return "same"
+
+
 def plan_view(db: Session, plan: WeeklyPlan) -> dict:
     prev = previous_approved(db, plan)
     prev_by_slot: dict[str, dict] = {}
@@ -939,20 +983,26 @@ def plan_view(db: Session, plan: WeeklyPlan) -> dict:
                 })
 
     start = date.fromisoformat(plan.plan_json["start_date"])
+    recent = trained_recently(db, plan)
     days = []
     for d in sorted(plan.plan_json["days"], key=lambda d: date_of(start, d["day_of_week"])):
         day_date = date_of(start, d["day_of_week"])
         exercises = []
         for ex in d.get("exercises", []):
-            p = ex.get("_progression") or {}
+            rx, engine = prescription_of(ex), ex.get("_engine")
+            differs = engine and rx and (engine["sets"], engine["reps"], engine["load_lbs"]) != (rx["sets"], rx["reps"], rx["load_lbs"])
+            last = prev_by_slot.get(ex["slot"])
             exercises.append({
                 "name": ex["name"],
                 "slot": ex["slot"],
                 "superset_id": ex.get("superset_id"),
                 **_rx(ex),
-                "action": "cold_start" if ex.get("_cold_start") else p.get("action"),
-                "reason": "no history — starting load inferred" if ex.get("_cold_start") else p.get("reason"),
-                "last_week": prev_by_slot.get(ex["slot"]),
+                "target_rpe": rx["target_rpe"] if rx else None,
+                "action": _change(rx, last, ex["name"]),
+                "reason": rx["reason"] if rx else None,
+                "engine": {k: engine[k] for k in ("sets", "reps", "load_lbs")} if differs else None,
+                "no_history": ex["exercise_template_id"] not in recent,
+                "last_week": last,
             })
         days.append({
             "day_of_week": d["day_of_week"], "date": f"{day_date:%b} {day_date.day}",
@@ -988,6 +1038,11 @@ def plan_text(view: dict) -> str:
             continue
         lines.append(f"{d['day_of_week'].capitalize()} {d['date']} ({d['type']}{', lighter version' if d['eased'] else ''}):")
         for e in d["exercises"]:
-            load = f"{e['load_lbs']} lbs" if e["load_lbs"] else "load TBD"
-            lines.append(f"  - [{e['slot']}] {e['name']}: {e['sets']}x{e['reps']} @ {load} — {e['action'] or ''}")
+            if e["action"] == "needs_prescription":
+                lines.append(f"  - [{e['slot']}] {e['name']}: NEEDS A PRESCRIPTION")
+                continue
+            engine = f" (engine: {e['engine']['sets']}x{e['engine']['reps']} @ {e['engine']['load_lbs']})" if e["engine"] else ""
+            flag = " [no history]" if e["no_history"] else ""
+            lines.append(f"  - [{e['slot']}] {e['name']}: {e['sets']}x{e['reps']} @ {e['load_lbs']} lbs, RPE {e['target_rpe']:g}"
+                         f"{engine}{flag} — {e['reason']}")
     return "\n".join(lines)
