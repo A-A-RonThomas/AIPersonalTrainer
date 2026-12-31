@@ -215,28 +215,30 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now personal-trainer
 ```
 
-Update (back up first; a migration can change data):
+Update (back up first; a migration can change data). Postgres runs in the Docker container `postgres`
+(the host has no Postgres client), so the backup runs inside it; use the user and database from `DATABASE_URL`:
 
 ```bash
 cd ~/AIPersonalTrainer
-set -a; . ./.env; set +a              # loads DATABASE_URL for pg_dump
-pg_dump -Fc "$DATABASE_URL" > ~/trainer-backup-$(date +%F-%H%M).dump
+docker exec postgres pg_dump -Fc -U aaront personal_trainer_dev > ~/trainer-backup-$(date +%F-%H%M).dump
+docker exec -i postgres pg_restore --list < "$(ls -t ~/trainer-backup-*.dump | head -1)" | grep -c "TABLE DATA"   # one per table
 git pull
 venv/bin/pip install -r requirements.txt
 venv/bin/alembic upgrade head
 sudo systemctl restart personal-trainer
 ```
 
-To test a branch before merging it, use `git fetch && git checkout <branch>` in place of `git pull`.
+To test a branch before merging it, use `git fetch && git checkout <branch>` in place of `git pull`. To go back
+from a branch whose migrations main doesn't have, run `venv/bin/alembic downgrade <main's head>` before
+`git checkout main`: the downgrade code only exists on the branch.
 
 Roll back to the backup and the code it matched:
 
 ```bash
 cd ~/AIPersonalTrainer
-set -a; . ./.env; set +a
 sudo systemctl stop personal-trainer
 git checkout main                     # or the commit you were on
-pg_restore --clean --if-exists -d "$DATABASE_URL" ~/trainer-backup-<date>.dump
+docker exec -i postgres pg_restore --clean --if-exists -U aaront -d personal_trainer_dev < ~/trainer-backup-<date>.dump
 sudo systemctl start personal-trainer
 ```
 
