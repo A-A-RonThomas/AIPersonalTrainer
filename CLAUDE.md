@@ -67,7 +67,7 @@ Defaults in `app/engine/limits.py`; any of them can be overridden by a JSON file
 | weekly volume | 3–20 working sets per muscle group trained that week |
 | shape | exactly one valid entry per planned exercise, for the exercise picked there |
 
-Compound slots: chest_compound, shoulder_compound, quad_compound, hip_hinge, vertical_pull, horizontal_pull; everything else counts as isolation. Pain flags come from Claude (`pain_flags`) and from a scan of the week's notes and each exercise's Hevy note from the last 14 days (a sentence with a pain word flags the lift it names and the slots that load the body part it names); Claude can't clear the scanned ones.
+Compound slots: chest_compound, shoulder_compound, quad_compound, hip_hinge, vertical_pull, horizontal_pull; everything else (including hamstring_curl and quad_isolation) counts as isolation. Weekly volume counts each set toward every group its slot trains: hip_hinge toward hamstrings and glutes, so a week without the glute slot still trains glutes. The engine's reference suggestion uses the same rep and set limits, is priced at RPE 8, and is fitted inside every per-exercise limit (e1RM cap, load step, pain, endurance) before Claude sees it. Pain flags come from Claude (`pain_flags`) and from a scan of the week's notes and each exercise's Hevy note from the last 14 days (a sentence with a pain word flags the lift it names and the slots that load the body part it names); Claude can't clear the scanned ones.
 
 ## Data model
 
@@ -84,10 +84,12 @@ History must be **rolling per-exercise**, not just last week. Persist program st
 Days are defined by movement-pattern muscle-coverage SLOTS, not fixed exercises — slots are the invariant that guarantees the same muscles get hit. Variability comes from rotating which exercise fills each slot, biased away from recent picks. Optionally pin an anchor compound for progression and rotate only accessories. The same slot vocabulary is shared across both schedule types (history/progression is keyed by slot, not day type).
 
 - **Upper:** chest compound, vertical pull, shoulder compound, horizontal pull, tricep isolation, bicep, rear delt.
-- **Lower:** quad compound, hip hinge/hamstring, glute, calf, core.
+- **Lower:** quad compound, hip hinge, hamstring curl\*, quad isolation\*, glute\* (off by default), calf, core. \* optional: Claude may leave it out of a day without failing the picks.
 - **Push:** chest compound, shoulder compound, chest isolation, shoulder isolation, tricep isolation.
 - **Pull:** vertical pull, horizontal pull, bicep, rear delt.
-- **Legs:** quad compound, hip hinge/hamstring, glute, calf, core.
+- **Legs:** same slots as Lower.
+
+Hinges (deadlifts, RDLs, good mornings) are hip_hinge whatever muscle Hevy tags them with; leg curls and glute ham raises are hamstring_curl; leg extensions are quad_isolation (migration 0013 moved existing rows and records each move so the downgrade is exact). Each day is ordered by its slot order with default supersets (`SUPERSET_PAIRS`): a superset sits where its first slot falls, a pair missing one slot runs solo, and solo lifts keep their place. Default lower/legs day: squat (solo) → hinge (solo) → hamstring curl + quad isolation → [glute solo, if added] → calf + core. `last_week_picks` and anchors are per day, since one slot can hold a different lift on each day (deadlift Monday, RDL Thursday).
 
 `ProgramState.schedule_type` (`"upper_lower"` | `"ppl"`) picks which pair/triplet of day types is in play; `ProgramState.training_days_per_week` (3, 4, or 6) picks the cadence within it. Weeks start on Sunday. Fixed layouts, Sun–Sat (see `app/engine/split.py`):
 

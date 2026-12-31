@@ -31,13 +31,21 @@ def classify_template(template: dict) -> str | None:
     if _contains(primary, "calf", "calve", "gastrocnemius", "soleus"):
         return "calf"
 
+    # Hinges are compounds whichever muscle Hevy tags them with (it tags Deadlift (Barbell) "glutes").
+    if _contains(name, "deadlift", "good morning") and _contains(primary, "glute", "hamstring", "lower back", "lower_back", "leg"):
+        return "hip_hinge"
+
     if _contains(primary, "glute", "gluteus"):
         return "glute"
 
     if _contains(primary, "hamstring"):
+        if _contains(name, "curl", "glute ham", "nordic"):
+            return "hamstring_curl"
         return "hip_hinge"
 
     if _contains(primary, "quad", "quadricep"):
+        if _contains(name, "extension", "sissy"):
+            return "quad_isolation"
         return "quad_compound"
 
     if _contains(primary, "bicep", "brachialis", "brachioradialis"):
@@ -92,9 +100,13 @@ def classify_template(template: dict) -> str | None:
 
     # Leg catch-alls
     if _contains(primary, "leg", "hip", "adductor", "abductor"):
-        if _contains(name, "curl", "deadlift", "rdl", "hinge"):
+        if _contains(name, "curl"):
+            return "hamstring_curl"
+        if _contains(name, "deadlift", "rdl", "hinge"):
             return "hip_hinge"
-        if _contains(name, "press", "squat", "lunge", "step", "extension"):
+        if _contains(name, "extension"):
+            return "quad_isolation"
+        if _contains(name, "press", "squat", "lunge", "step"):
             return "quad_compound"
         if _contains(name, "hip thrust", "kickback"):
             return "glute"

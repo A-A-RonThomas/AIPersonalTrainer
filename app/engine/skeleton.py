@@ -19,6 +19,8 @@ class Slot:
     key: str
     label: str
     anchor: bool = False  # anchor slots prefer the same exercise week-to-week
+    optional: bool = False  # can be left out of a day without failing the picks
+    default: bool = True  # on the day unless left out; an optional slot with default=False is added by choice
     options: list[SlotExercise] = field(default_factory=list)
 
 
@@ -33,11 +35,13 @@ UPPER_SLOTS: list[Slot] = [
 ]
 
 LOWER_SLOTS: list[Slot] = [
-    Slot(key="quad_compound", label="Quad Compound",         anchor=True),
-    Slot(key="hip_hinge",     label="Hip Hinge / Hamstring", anchor=True),
-    Slot(key="glute",         label="Glute"),
-    Slot(key="calf",          label="Calf"),
-    Slot(key="core",          label="Core"),
+    Slot(key="quad_compound",  label="Quad Compound",         anchor=True),
+    Slot(key="hip_hinge",      label="Hip Hinge",             anchor=True),
+    Slot(key="hamstring_curl", label="Hamstring Curl",        optional=True),
+    Slot(key="quad_isolation", label="Quad Isolation",        optional=True),
+    Slot(key="glute",          label="Glute",                 optional=True, default=False),
+    Slot(key="calf",           label="Calf"),
+    Slot(key="core",           label="Core"),
 ]
 
 PUSH_SLOTS: list[Slot] = [
@@ -55,13 +59,7 @@ PULL_SLOTS: list[Slot] = [
     Slot(key="rear_delt",       label="Rear Delt"),
 ]
 
-LEGS_SLOTS: list[Slot] = [
-    Slot(key="quad_compound", label="Quad Compound",         anchor=True),
-    Slot(key="hip_hinge",     label="Hip Hinge / Hamstring", anchor=True),
-    Slot(key="glute",         label="Glute"),
-    Slot(key="calf",          label="Calf"),
-    Slot(key="core",          label="Core"),
-]
+LEGS_SLOTS: list[Slot] = LOWER_SLOTS
 
 # The active schedule_type (upper_lower | ppl) determines which of these day types
 # actually appear in a given week's layout (see app.engine.split) — both sets of
@@ -77,7 +75,9 @@ DAY_TYPE_SLOTS: dict[str, list[Slot]] = {
 
 ANCHOR_SLOTS: set[str] = {s.key for slots in DAY_TYPE_SLOTS.values() for s in slots if s.anchor}
 
-# Slots paired into supersets. Exercises alternate back-to-back; rest comes after both.
+# Default supersets: exercises alternate back-to-back, rest comes after both. A superset sits where
+# its first slot falls in the day's slot order; when only one of a pair is on the day it runs solo
+# there. Every other slot is solo.
 SUPERSET_PAIRS: dict[str, list[tuple[str, str]]] = {
     "upper": [
         ("chest_compound", "vertical_pull"),      # horizontal push ↔ vertical pull
@@ -86,9 +86,10 @@ SUPERSET_PAIRS: dict[str, list[tuple[str, str]]] = {
         # rear_delt is solo
     ],
     "lower": [
-        ("quad_compound", "hip_hinge"),  # quad ↔ hamstring
-        ("glute", "calf"),
-        # core is solo
+        # quad_compound and hip_hinge are solo: two heavy compounds don't share rest
+        ("hamstring_curl", "quad_isolation"),
+        ("calf", "core"),
+        # glute is solo
     ],
     "push": [
         ("chest_compound", "shoulder_compound"),
@@ -99,13 +100,13 @@ SUPERSET_PAIRS: dict[str, list[tuple[str, str]]] = {
         ("vertical_pull", "horizontal_pull"),
         ("bicep", "rear_delt"),
     ],
-    "legs": [
-        ("quad_compound", "hip_hinge"),
-        ("glute", "calf"),
-        # core is solo
-    ],
 }
+SUPERSET_PAIRS["legs"] = SUPERSET_PAIRS["lower"]
 
 
 def slots_for_day(day_type: str) -> list[Slot]:
     return DAY_TYPE_SLOTS.get(day_type, [])
+
+
+def slot_order(day_type: str) -> list[str]:
+    return [s.key for s in DAY_TYPE_SLOTS.get(day_type, [])]

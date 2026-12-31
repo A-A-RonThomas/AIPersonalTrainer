@@ -121,9 +121,13 @@ def test_claudes_prescription_becomes_the_sets_and_the_engine_stays_a_reference(
 
     bench = exercise(draft, "sunday", "chest_compound")
     assert [(st["reps"], st["load_lbs"], st["rpe_target"]) for st in bench["sets"]] == [(6, 155, 8.5)] * 4
-    assert bench["_engine"]["sets"] == 3 and bench["_engine"]["reps"] == 9 and bench["_engine"]["load_lbs"] == 150
+    # +1 rep at 150 would imply an e1RM over the cap (150 x 8 with no RPE logged reads as RIR 0), so the
+    # engine's reference is fitted down to the heaviest load that passes at 9 reps and RPE 8.
+    engine = bench["_engine"]
+    assert (engine["sets"], engine["reps"], engine["load_lbs"], engine["target_rpe"]) == (3, 9, 145, 8)
+    assert "implied e1RM cap" in engine["reason"]
     row = next(e for d in planning.plan_view(db, draft)["days"] for e in d["exercises"] if e["slot"] == "chest_compound")
-    assert row["reason"] == "150 x 8 clean" and row["engine"] == {"sets": 3, "reps": 9, "load_lbs": 150}
+    assert row["reason"] == "150 x 8 clean" and row["engine"] == {"sets": 3, "reps": 9, "load_lbs": 145}
     assert row["no_history"] is False
     assert draft.plan_json["_generation"]["stage"] == "ready"
 

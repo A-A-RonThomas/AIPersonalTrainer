@@ -4,13 +4,15 @@ from datetime import date
 
 import pytest
 
-from app.engine.evaluation import evaluate_exercise
+from app.engine.evaluation import evaluate_exercise, scheme_for
 from app.models import ExerciseHistory
+
+SLOT = "quad_compound"  # a compound slot: its rep range is the goal's compound range
 
 
 def session(sets, week=1):
     return ExerciseHistory(
-        exercise_template_id="x", exercise_name="x", slot="s", week_number=week, workout_date=date(2026, 11, week * 7),
+        exercise_template_id="x", exercise_name="x", slot=SLOT, week_number=week, workout_date=date(2026, 11, week * 7),
         sets_data=[{"reps": r, "load_lbs": lbs, "completed": True} for r, lbs in sets],
     )
 
@@ -18,7 +20,7 @@ def session(sets, week=1):
 def decide(*sessions, goal="hypertrophy", planned=None, planned_goal=None):
     """planned: (reps, lbs) the approved plans prescribed, every week, under planned_goal (default: goal)."""
     rx = {(s.week_number, "x"): (*planned, planned_goal or goal) for s in sessions} if planned else {}
-    d = evaluate_exercise("x", "s", list(sessions), goal, rx)
+    d = evaluate_exercise("x", SLOT, list(sessions), goal, rx)
     return d.action, d.new_sets, d.new_reps, d.new_load_lbs
 
 
@@ -75,8 +77,8 @@ def test_going_heavier_never_reads_as_a_goal_switch(done):
 @pytest.mark.parametrize("planned", [None, (5, 200)])
 def test_switching_to_a_higher_rep_goal_reprices_from_e1rm(planned):
     """5 x 200 (no RPE, so read as to failure) is an e1RM of 233; 6 reps at RPE 8 is 184 → 180.
-    The old fixed 30% cut made it 140. Sets come into hypertrophy's range."""
-    assert decide(session([(5, 200)] * 5), planned=planned, planned_goal="strength") == ("transition", 3, 6, 180)
+    The old fixed 30% cut made it 140. Sets come into hypertrophy's range (2-4, the same limit the validator uses)."""
+    assert decide(session([(5, 200)] * 5), planned=planned, planned_goal="strength") == ("transition", 4, 6, 180)
 
 
 @pytest.mark.parametrize("done, expected", [
@@ -93,11 +95,10 @@ def test_switching_to_a_lower_rep_goal_reprices_held_and_clean_lifts_alike(done,
                                       for b in ("endurance", "strength", "hypertrophy") if a != b])
 @pytest.mark.parametrize("missed", [False, True])
 def test_changing_the_goal_never_leaves_reps_outside_the_new_range(old, new, missed):
-    from app.engine.progression import get_scheme
-    for reps in range(get_scheme(old).rep_min, get_scheme(old).rep_max + 1):
+    for reps in range(scheme_for(old, SLOT).rep_min, scheme_for(old, SLOT).rep_max + 1):
         done = [(reps, 100)] * 2 + [(reps - 1 if missed else reps, 100)]
         _, sets, new_reps, load = decide(session(done), goal=new, planned=(reps, 100), planned_goal=old)
-        scheme = get_scheme(new)
+        scheme = scheme_for(new, SLOT)
         assert scheme.rep_min <= new_reps <= scheme.rep_max and 1 <= sets <= scheme.max_sets
         if new == "endurance":
             assert load <= 100

@@ -30,11 +30,18 @@ Weekly flow (when the user asks to plan or generate next week):
    Weeks run Sunday to Saturday. Check the start_date it returns is the week the user meant.
    It returns the goal, the limits, the recovery block, slot menus, and exercise_evidence (below).
 2. From the slot menus, pick one exercise per slot for every lifting day and call choose_exercises.
-   - Anchor slots (anchor=true) keep last week's exercise unless a note flags pain there.
-   - Non-anchor slots: rotate away from last_week_picks when there's another option.
+   - last_week_picks is per day ({day: [{slot, name, template_id}]}): the same slot can hold a
+     different lift on different days (deadlift on Monday, RDL on Thursday). Compare each day with
+     the same day last week.
+   - Anchor slots (anchor=true) keep last week's exercise on that same day unless a note flags pain there.
+   - Non-anchor slots: rotate away from that day's last pick when there's another option.
    - Pain note ("shoulder twinged on incline"): swap that movement for a joint-friendlier option.
    - Boredom note ("bored of barbell rows"): rotate to any other option in the slot.
-   - Use only template_ids from the menu. Never drop a slot that has options.
+   - Use only template_ids from the menu. Never drop a required slot that has options.
+   - Optional slots (optional=true) may be left out. Include the ones with on_by_default=true unless
+     there's a reason not to (a short session, a pain note); add one with on_by_default=false only
+     when the user asks for it or a note calls for it.
+   - The server orders each day and groups its supersets from the slots picked.
 3. choose_exercises returns every exercise to prescribe, each with its own limits and the engine's
    suggestion. Call finalize_week with:
    - prescriptions: one entry per exercise: {day, slot, template_id, sets, reps, load_lbs,
@@ -53,7 +60,8 @@ The evidence (exercise_evidence, by template_id; get_coaching_menu returns it ag
   Low confidence means no RPE was logged (read as taken to failure) or sets over 10 reps.
 - past_prescriptions: what you prescribed before, why, and the outcome: hit or missed, actual vs
   target RPE, and the e1RM change.
-- engine_suggestion: a deterministic double-progression rule's answer. A reference only.
+- engine_suggestion: a deterministic double-progression rule's answer at target RPE 8, already
+  fitted inside the exercise's limits (its reason says when it was). A reference only.
 For older or other history, call get_workout_history.
 
 Prescribing:

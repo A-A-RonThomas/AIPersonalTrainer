@@ -15,7 +15,8 @@ Per exercise:
   no_history_reason           – a loaded exercise with no recent history names its comparison lift
                                 (when any lift has recent history to compare against)
 Per week:
-  weekly_sets                 – working sets per muscle group within [min, max] for groups trained
+  weekly_sets                 – working sets per muscle group within [min, max] for groups trained;
+                                a set counts toward every group its slot trains (hinges: hamstrings and glutes)
 
 Prescriptions carried over from plans made before Claude prescribed (legacy) skip the
 per-exercise rules but still count toward weekly volume.
@@ -96,6 +97,38 @@ def lift_limits(goal: str, slot: str, lift: Lift, flagged: bool, limits: Limits)
     return out
 
 
+def fit_suggestion(goal: str, slot: str, lift: Lift, flagged: bool, limits: Limits,
+                   sets: int, reps: int, load: float, target_rpe: float) -> tuple[dict, list[str]]:
+    """Fit the engine's reference suggestion inside every per-exercise limit, so it never breaks a rule
+    Claude is held to. Only the engine's numbers are adjusted here; Claude's are only ever checked.
+    Returns the fitted {sets, reps, load_lbs, target_rpe} and a note for each change."""
+    lim = lift_limits(goal, slot, lift, flagged, limits)
+    notes = []
+    lo, hi = lim["reps"]
+    if not lo <= reps <= hi:
+        reps = min(max(reps, lo), hi)
+        notes.append(f"reps into the {lo}-{hi} range")
+    lo, hi = lim["sets"]
+    if not lo <= sets <= hi:
+        sets = min(max(sets, lo), hi)
+        notes.append(f"sets into the {lo}-{hi} range")
+    target_rpe = min(target_rpe, lim["max_target_rpe"])
+    step = lim["load_step_lbs"]
+    fitted = int(load // step) * step
+    if load > 0:
+        if "max_implied_e1rm" in lim:
+            capped = max_load(lim["max_implied_e1rm"], reps, target_rpe, step)
+            if capped < fitted:
+                fitted = capped
+                notes.append(f"load down to {capped:g} for the implied e1RM cap")
+        if "max_load_lbs" in lim and fitted > lim["max_load_lbs"]:
+            fitted = int(lim["max_load_lbs"] // step) * step
+            notes.append(f"load down to {fitted:g}: " + ("pain flag" if flagged else "endurance never adds weight"))
+        if "min_load_lbs" in lim:
+            fitted = max(fitted, lim["min_load_lbs"])
+    return {"sets": sets, "reps": reps, "load_lbs": fitted, "target_rpe": target_rpe}, notes
+
+
 def validate_week(
     goal: str,
     entries: list[Entry],
@@ -171,8 +204,7 @@ def validate_week(
         return errors
     volume: dict[str, int] = {}
     for e in entries:
-        group = MUSCLE_GROUPS.get(e.slot)
-        if group:
+        for group in MUSCLE_GROUPS.get(e.slot, ()):
             volume[group] = volume.get(group, 0) + e.rx["sets"]
     lo, hi = limits.weekly_sets_per_muscle
     for group, total in sorted(volume.items()):
@@ -189,8 +221,10 @@ BODY_PARTS = {
     "elbow": {"tricep_isolation", "bicep"}, "tricep": {"tricep_isolation"}, "bicep": {"bicep"},
     "wrist": {"bicep", "tricep_isolation"},
     "back": {"hip_hinge", "horizontal_pull"}, "lat": {"vertical_pull", "horizontal_pull"},
-    "knee": {"quad_compound"}, "quad": {"quad_compound"},
-    "hamstring": {"hip_hinge"}, "hip": {"hip_hinge", "glute", "quad_compound"}, "glute": {"glute"},
+    "knee": {"quad_compound", "quad_isolation"}, "quad": {"quad_compound", "quad_isolation"},
+    "hamstring": {"hip_hinge", "hamstring_curl"},
+    "hip": {"hip_hinge", "glute", "quad_compound", "hamstring_curl", "quad_isolation"},
+    "glute": {"glute", "hip_hinge"},
     "calf": {"calf"}, "achilles": {"calf"}, "ankle": {"calf", "quad_compound"},
     "abs": {"core"}, "core": {"core"}, "neck": {"shoulder_compound", "horizontal_pull"},
 }

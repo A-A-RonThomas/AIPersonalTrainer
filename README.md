@@ -182,7 +182,8 @@ The lighter version keeps the same weights and reps with one set fewer per lift.
 ### How each week's numbers are decided
 
 - **Evidence:** for every exercise, the last 8 weeks of sessions (planned vs done, with RPE), an estimated 1-rep max (e1RM = load × (1 + (reps + 10 − RPE) / 30), median of the last 3 sessions, marked low confidence when RPE wasn't logged or reps were over 10), and how each past prescription went: hit or missed, RPE against target, e1RM change. Warm-ups never count.
-- **Claude** writes the sets, reps, weight and target RPE, with a reason shown on the card. It also sees what a simple double-progression rule would do, and the card shows that number where Claude differs.
+- **Claude** writes the sets, reps, weight and target RPE, with a reason shown on the card. It also sees what a simple double-progression rule would do (priced at RPE 8 and kept inside the same limits), and the card shows that number where Claude differs.
+- **Days** are built from slots. A lower day is squat → hinge (deadlift, RDL, good morning) → leg curl + leg extension → calf + core; the leg curl, leg extension and glute slots are optional, and glute is off unless asked for. Compound slots are chest, shoulder press, squat, hinge, and both pulls; everything else is isolation.
 - **Limits,** checked in code before anything is saved and again before anything reaches Hevy (defaults in [app/engine/limits.py](app/engine/limits.py); override any of them with a JSON file named in `LIMITS_FILE`):
 
   | Rule | Default |
@@ -194,7 +195,7 @@ The lighter version keeps the same weights and reps with one set fewer per lift.
   | Endurance | no weight above last session's top set |
   | Pain | no increase on a lift flagged by Claude or by a pain word in my notes |
   | New exercise | the reason names the lift its weight was worked out from |
-  | Weekly volume | 3–20 working sets per muscle group |
+  | Weekly volume | 3–20 working sets per muscle group (hinges count toward hamstrings and glutes) |
 
 ## Running on the home server
 

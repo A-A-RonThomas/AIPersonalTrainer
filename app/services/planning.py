@@ -29,14 +29,15 @@ from app.config import settings
 from app.engine.e1rm import current_e1rm, session_e1rm, working_sets
 from app.engine.evaluation import Prescriptions, build_eval_map
 from app.engine.limits import Limits, load_limits
-from app.engine.progression import ProgressionDecision, round5
-from app.engine.skeleton import ANCHOR_SLOTS, DAY_TYPE_SLOTS, SUPERSET_PAIRS
+from app.engine.progression import TRANSITION_RPE, ProgressionDecision, round5
+from app.engine.skeleton import ANCHOR_SLOTS, DAY_TYPE_SLOTS, SUPERSET_PAIRS, slot_order
 from app.engine.split import DAYS_OF_WEEK, date_of, labeled_split, week_start
-from app.engine.validation import Entry, Lift, lift_limits, scan_pain, validate_week
+from app.engine.validation import Entry, Lift, fit_suggestion, lift_limits, scan_pain, validate_week
 from app.hevy.adapter import LIGHT_MARK, HevyClient
 from app.models import ExerciseHistory, ExerciseProfile, ExerciseTemplate, Prescription, ProgramState, WeeklyPlan
 
 HISTORY_WEEKS = 4
+ENGINE_RPE = TRANSITION_RPE  # the effort the engine's reference suggestions are priced at
 EVIDENCE_WEEKS = 8  # how far back prepare_week's per-exercise evidence reaches
 SYNC_WEEKS = EVIDENCE_WEEKS + 1
 NOTE_CHARS = 200
@@ -325,12 +326,22 @@ def sync_recent_workouts(db: Session, hevy: HevyClient, weeks_back: int | None =
 # Step 1: prepare                                                      #
 # ------------------------------------------------------------------ #
 
-def previous_picks(db: Session) -> dict[str, str]:
-    """Last approved week's exercise name per slot."""
+def previous_picks(db: Session) -> dict[str, list[dict]]:
+    """Last approved week's exercises per day: {day: [{slot, name, template_id}]}. Kept per day because
+    the same slot can hold a different lift on each day (deadlift on Monday, RDL on Thursday). The slot
+    is the exercise's current one, so a lift that has since moved slot shows where it can be picked now."""
     last = db.query(WeeklyPlan).filter(WeeklyPlan.status == "approved").order_by(desc(WeeklyPlan.week_number)).first()
     if not last:
         return {}
-    return {ex["slot"]: ex["name"] for day in last.plan_json.get("days", []) for ex in day.get("exercises", [])}
+    current = {t.template_id: t.slot for t in db.query(ExerciseTemplate)}
+    return {
+        day["day_of_week"]: [
+            {"slot": current.get(ex["exercise_template_id"], ex["slot"]), "name": ex["name"],
+             "template_id": ex["exercise_template_id"]}
+            for ex in day["exercises"]
+        ]
+        for day in lifting_days(last.plan_json)
+    }
 
 
 def resolve_profile(db: Session, profile_name: str) -> ExerciseProfile | None:
@@ -402,6 +413,7 @@ def selection_menu(db: Session, plan: WeeklyPlan) -> dict:
                     "slot": s.key,
                     "label": s.label,
                     "anchor": s.key in ANCHOR_SLOTS,
+                    **({"optional": True, "on_by_default": s.default} if s.optional else {}),
                     "options": pool.get(s.key, []),
                 }
                 for s in DAY_TYPE_SLOTS[day["type"]]
@@ -419,6 +431,7 @@ def exercise_evidence(db: Session, plan: WeeklyPlan, only: set[str] | None = Non
     pool = enabled_pool(db)
     slots = {s.key for day in lifting_days(plan.plan_json) for s in DAY_TYPE_SLOTS[day["type"]]}
     names = {o["template_id"]: o["name"] for slot in slots for o in pool.get(slot, [])}
+    slot_of = {o["template_id"]: slot for slot in slots for o in pool.get(slot, [])}
     if only is not None:
         names = {tid: name for tid, name in names.items() if tid in only}
     equipment = {t.template_id: t.equipment for t in db.query(ExerciseTemplate)}
@@ -431,7 +444,9 @@ def exercise_evidence(db: Session, plan: WeeklyPlan, only: set[str] | None = Non
     ):
         rows[r.exercise_template_id].append(r)
     planned = planned_by_week(db)
-    engine, _ = build_eval_map(history_for(db, plan.week_number), plan.goal, prescriptions_for(db))
+    ctx = EvalContext(db, plan.plan_json)
+    lifts = lift_context(db, plan, set(names))
+    pain = pain_flags(db, plan, plan.plan_json)
     prior = past_prescriptions(db, set(names), exclude_plan=plan.id) if past else {}
 
     out: dict[str, dict] = {}
@@ -462,11 +477,9 @@ def exercise_evidence(db: Session, plan: WeeklyPlan, only: set[str] | None = Non
         else:
             entry["e1rm"] = {"current": None, "why": "bodyweight" if equipment.get(tid) == "none"
                              else "no load logged" if history else "no sessions in the last 8 weeks"}
-        if (d := engine.get(tid)) is not None:
-            entry["engine_suggestion"] = {
-                "reference_only": True, "sets": d.new_sets, "reps": d.new_reps, "load_lbs": d.new_load_lbs,
-                "action": d.action, "reason": d.reason,
-            }
+        if ctx.id_map.get(tid) is not None:
+            flagged = bool(pain.get(tid) or pain.get(slot_of[tid]))
+            entry["engine_suggestion"] = {"reference_only": True, **ctx.suggestion(tid, slot_of[tid], lifts[tid], flagged)}
         out[tid] = entry
     return out
 
@@ -605,14 +618,17 @@ class EvalContext:
 
     def __init__(self, db: Session, plan_json: dict):
         self.history = history_for(db, plan_json["week_number"])
-        self.equipment = {t.template_id: t.equipment for t in db.query(ExerciseTemplate)}
+        templates = db.query(ExerciseTemplate).all()
+        self.equipment = {t.template_id: t.equipment for t in templates}
+        self.names = {t.template_id: t.name for t in templates}
+        slots = {t.template_id: t.slot for t in templates}
         # The slot-level decision comes from the slot's most recent session (see evaluation._latest).
         self.slot_source: dict[str, str] = {}
         for h in sorted(self.history, key=lambda h: (h.week_number, h.workout_date)):
             self.slot_source[h.slot] = h.exercise_template_id
         self.goal = plan_json["goal"]
         self.prescriptions = prescriptions_for(db)
-        self.id_map, self.slot_map = build_eval_map(self.history, self.goal, self.prescriptions)
+        self.id_map, self.slot_map = build_eval_map(self.history, self.goal, self.prescriptions, limits(), slots)
 
     def borrows_from_slot(self, tid: str, slot: str) -> bool:
         """An exercise with no history of its own takes the weight of the slot's last exercise only
@@ -626,6 +642,20 @@ class EvalContext:
         if self.id_map.get(tid) is not None:
             return self.id_map[tid]
         return self.slot_map.get(slot) if self.borrows_from_slot(tid, slot) else None
+
+    def suggestion(self, tid: str, slot: str, lift: Lift, flagged: bool) -> dict | None:
+        """The engine's decision as a prescription at RPE 8, fitted inside every per-exercise limit."""
+        d = self.decision(tid, slot)
+        if d is None:
+            return None
+        rx, notes = fit_suggestion(self.goal, slot, lift, flagged, limits(), d.new_sets, d.new_reps, d.new_load_lbs,
+                                   ENGINE_RPE)
+        reason = d.reason
+        if self.id_map.get(tid) is None:
+            reason += f" (from {self.names.get(self.slot_source[slot], 'the slot')}, the slot's last exercise)"
+        if notes:
+            reason += "; fitted to the limits: " + ", ".join(notes)
+        return {**rx, "action": d.action, "reason": reason}
 
 
 def legacy_prescription(ex: dict) -> dict | None:
@@ -646,15 +676,24 @@ def prescription_of(ex: dict) -> dict | None:
 
 
 def _assign_supersets(day: dict) -> None:
-    pairs = SUPERSET_PAIRS.get(day["type"], [])
-    slot_to_ss = {s: i for i, pair in enumerate(pairs, start=1) for s in pair}
+    """Order the day by its slot order and group the default superset pairs. A superset sits where
+    its first slot falls; a pair with only one of its slots on the day runs solo; solo lifts keep their
+    place (a heavy squat and deadlift stay first, not pushed behind the supersets)."""
+    order = {slot: i for i, slot in enumerate(slot_order(day["type"]))}
+    present = {ex["slot"] for ex in day["exercises"]}
+    pairs = [p for p in SUPERSET_PAIRS.get(day["type"], []) if all(slot in present for slot in p)]
+    group = {slot: i for i, pair in enumerate(pairs) for slot in pair}
+
+    def position(ex: dict) -> tuple[int, int]:
+        slot = ex["slot"]
+        first = min(order.get(s, len(order)) for s in pairs[group[slot]]) if slot in group else order.get(slot, len(order))
+        return first, order.get(slot, len(order))
+
+    day["exercises"].sort(key=position)
+    ids: dict[int, int] = {}
     for ex in day["exercises"]:
-        ex["superset_id"] = slot_to_ss.get(ex["slot"])
-    grouped: dict[int, list] = defaultdict(list)
-    solo = []
-    for ex in day["exercises"]:
-        (grouped[ex["superset_id"]] if ex["superset_id"] is not None else solo).append(ex)
-    day["exercises"] = [ex for sid in sorted(grouped) for ex in grouped[sid]] + solo
+        g = group.get(ex["slot"])
+        ex["superset_id"] = ids.setdefault(g, len(ids) + 1) if g is not None else None
 
 
 def lighter_sets(sets: list[dict]) -> list[dict]:
@@ -676,10 +715,12 @@ def _apply_easing(day: dict) -> None:
             ex["sets"] = lighter_sets(ex["sets"])
 
 
-def rebuild(db: Session, plan_json: dict) -> EvalContext:
+def rebuild(db: Session, plan: WeeklyPlan, plan_json: dict) -> EvalContext:
     """Derive every exercise's sets from its stored prescription (none yet: no sets) and refresh
-    the engine's reference decision beside it. Mutates plan_json."""
+    the engine's reference suggestion beside it. Mutates plan_json."""
     ctx = EvalContext(db, plan_json)
+    lifts = lift_context(db, plan, {e["exercise_template_id"] for d in lifting_days(plan_json) for e in d["exercises"]})
+    pain = pain_flags(db, plan, plan_json)
     plan_json.pop("_review", None)
     plan_json.pop("_cold_start_loads", None)
     for day in plan_json["days"]:
@@ -695,10 +736,8 @@ def rebuild(db: Session, plan_json: dict) -> EvalContext:
                 {"set_number": i + 1, "reps": rx["reps"], "load_lbs": rx["load_lbs"], "rpe_target": rx["target_rpe"]}
                 for i in range(rx["sets"])
             ] if rx else []
-            d = ctx.decision(ex["exercise_template_id"], ex["slot"])
-            ex["_engine"] = {
-                "sets": d.new_sets, "reps": d.new_reps, "load_lbs": d.new_load_lbs, "action": d.action, "reason": d.reason,
-            } if d else None
+            tid = ex["exercise_template_id"]
+            ex["_engine"] = ctx.suggestion(tid, ex["slot"], lifts[tid], bool(pain.get(tid) or pain.get(ex["slot"])))
         _apply_easing(day)
         _assign_supersets(day)
     return ctx
@@ -755,7 +794,7 @@ def set_picks(db: Session, plan: WeeklyPlan, picks: dict[str, dict[str, str]]) -
         for s in DAY_TYPE_SLOTS[day["type"]]:
             tid = day_picks.pop(s.key, None)
             if not tid:
-                if pool.get(s.key):
+                if pool.get(s.key) and not s.optional:
                     errors.append(f"{dow}: missing pick for slot {s.key}")
                 continue
             hit = by_id.get(tid)
@@ -776,7 +815,7 @@ def set_picks(db: Session, plan: WeeklyPlan, picks: dict[str, dict[str, str]]) -
         raise PlanningError("Picks rejected, nothing saved:\n- " + "\n- ".join(errors))
 
     plan_json["_generation"]["stage"] = "prescribe"
-    rebuild(db, plan_json)
+    rebuild(db, plan, plan_json)
     _set_stage(plan_json)
     _save(db, plan, plan_json)
     return plan
@@ -975,7 +1014,7 @@ def set_prescriptions(
         planned[key]["_prescription"] = {**rx, "id": old["id"] if same else uuid.uuid4().hex}
     if trainer_notes is not None:
         plan.trainer_notes = trainer_notes.strip()
-    rebuild(db, plan_json)
+    rebuild(db, plan, plan_json)
     _set_stage(plan_json)
     _save(db, plan, plan_json)
     return plan
@@ -1000,7 +1039,7 @@ def swap_exercise(db: Session, plan: WeeklyPlan, day_of_week: str, slot: str, te
         raise PlanningError(f"{template_id!r} is not an enabled {slot} option — use list_slot_options.")
     if ex["exercise_template_id"] != template_id:
         ex.update(exercise_template_id=template_id, name=option["name"], _prescription=None)
-    rebuild(db, plan_json)
+    rebuild(db, plan, plan_json)
     _set_stage(plan_json)
     _save(db, plan, plan_json)
     return plan
@@ -1019,7 +1058,7 @@ def move_workout(db: Session, plan: WeeklyPlan, from_day: str, to_day: str) -> W
     a["type"], b["type"] = b["type"], a["type"]
     a["exercises"], b["exercises"] = b["exercises"], a["exercises"]
     a["eased"], b["eased"] = bool(b.get("eased")), bool(a.get("eased"))
-    rebuild(db, plan_json)
+    rebuild(db, plan, plan_json)
     _save(db, plan, plan_json)
     return plan
 
@@ -1207,10 +1246,10 @@ def _rx(ex: dict) -> dict:
 
 
 def _change(rx: dict | None, last: dict | None, name: str) -> str:
-    """Direction vs last week's exercise in the slot: weight first, then reps, then sets."""
+    """Direction vs the same exercise last week: weight first, then reps, then sets."""
     if not rx:
         return "needs_prescription"
-    if not last or last["name"] != name:
+    if not last:  # last week's entry is looked up by exercise, so none means it's new
         return "new"
     for now, before in ((rx["load_lbs"], last["load_lbs"] or 0), (rx["reps"], last["reps"] or 0), (rx["sets"], last["sets"])):
         if now != before:
@@ -1219,14 +1258,17 @@ def _change(rx: dict | None, last: dict | None, name: str) -> str:
 
 
 def plan_view(db: Session, plan: WeeklyPlan) -> dict:
+    # Compared with the same exercise last week: on the same day if it was done then (Monday's deadlift
+    # against last Monday's, not Thursday's RDL in the same slot), otherwise on any day.
     prev = previous_approved(db, plan)
-    prev_by_slot: dict[str, dict] = {}
+    prev_same_day: dict[tuple[str, str], dict] = {}
+    prev_any_day: dict[str, dict] = {}
     if prev:
         for d in prev.plan_json.get("days", []):
             for ex in d.get("exercises", []):
-                prev_by_slot.setdefault(ex["slot"], {
-                    "name": ex["name"], **_rx({"sets": ex.get("_full_sets") or ex.get("sets")}),
-                })
+                last = {"name": ex["name"], **_rx({"sets": ex.get("_full_sets") or ex.get("sets")})}
+                prev_same_day.setdefault((d["day_of_week"], ex["exercise_template_id"]), last)
+                prev_any_day.setdefault(ex["exercise_template_id"], last)
 
     start = date.fromisoformat(plan.plan_json["start_date"])
     recent = trained_recently(db, plan)
@@ -1238,7 +1280,8 @@ def plan_view(db: Session, plan: WeeklyPlan) -> dict:
         for ex in d.get("exercises", []):
             rx, engine = prescription_of(ex), ex.get("_engine")
             differs = engine and rx and (engine["sets"], engine["reps"], engine["load_lbs"]) != (rx["sets"], rx["reps"], rx["load_lbs"])
-            last = prev_by_slot.get(ex["slot"])
+            tid = ex["exercise_template_id"]
+            last = prev_same_day.get((d["day_of_week"], tid)) or prev_any_day.get(tid)
             exercises.append({
                 "name": ex["name"],
                 "slot": ex["slot"],

@@ -107,7 +107,8 @@ EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint
 def prepare_week(notes: str = "", profile: str = "", start_date: str = "") -> str:
     """Start planning a week (Sunday to Saturday): syncs completed workouts from Hevy and creates a
     fresh draft (replacing any existing draft for that week). Returns plan_id, the goal, the limits
-    every prescription must pass, the recovery block, per-day slot menus of enabled exercises, and
+    every prescription must pass, the recovery block, per-day slot menus of enabled exercises (with
+    optional slots marked), last_week_picks per day, and
     exercise_evidence: for each option trained in the last 8 weeks (or prescribed before), its
     sessions (planned vs done, RPE, e1RM), current e1RM with confidence and trend, notes, past
     prescriptions with their outcomes, and the engine's suggestion (a reference only).
@@ -143,8 +144,9 @@ def prepare_week(notes: str = "", profile: str = "", start_date: str = "") -> st
 def choose_exercises(plan_id: int, picks: dict[str, dict[str, str]]) -> str:
     """Set the exercise for every slot of every lifting day on a draft:
     picks = {"sunday": {"chest_compound": "<template_id>", ...}, ...}. Each template_id must be an
-    enabled option for that slot (from prepare_week / list_slot_options). Rejects the whole call
-    with a list of problems if anything is off-menu. Returns the exercises to prescribe, each with
+    enabled option for that slot (from prepare_week / list_slot_options). Every required slot needs a
+    pick; optional slots (optional=true in the menu) may be left out. The server orders each day and
+    groups its supersets. Rejects the whole call with a list of problems if anything is off-menu. Returns the exercises to prescribe, each with
     its limits and the engine's suggestion; their evidence is in prepare_week's exercise_evidence."""
     with _db() as db:
         plan = planning.set_picks(db, planning.get_plan(db, plan_id), picks)

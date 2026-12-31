@@ -11,13 +11,16 @@ from pathlib import Path
 # Slots whose exercises are multi-joint compounds. Everything else counts as isolation.
 COMPOUND_SLOTS = {"chest_compound", "shoulder_compound", "quad_compound", "hip_hinge", "vertical_pull", "horizontal_pull"}
 
-# Weekly volume is counted per muscle group, from each slot's primary target.
-MUSCLE_GROUPS = {
-    "chest_compound": "chest", "chest_isolation": "chest",
-    "vertical_pull": "back", "horizontal_pull": "back",
-    "shoulder_compound": "shoulders", "shoulder_isolation": "shoulders",
-    "tricep_isolation": "triceps", "bicep": "biceps", "rear_delt": "rear delts",
-    "quad_compound": "quads", "hip_hinge": "hamstrings", "glute": "glutes", "calf": "calves", "core": "core",
+# Weekly volume is counted per muscle group: each working set counts once toward every group its
+# slot trains. Hinges load hamstrings and glutes, so a week without the glute slot still trains glutes.
+MUSCLE_GROUPS: dict[str, tuple[str, ...]] = {
+    "chest_compound": ("chest",), "chest_isolation": ("chest",),
+    "vertical_pull": ("back",), "horizontal_pull": ("back",),
+    "shoulder_compound": ("shoulders",), "shoulder_isolation": ("shoulders",),
+    "tricep_isolation": ("triceps",), "bicep": ("biceps",), "rear_delt": ("rear delts",),
+    "quad_compound": ("quads",), "quad_isolation": ("quads",),
+    "hip_hinge": ("hamstrings", "glutes"), "hamstring_curl": ("hamstrings",), "glute": ("glutes",),
+    "calf": ("calves",), "core": ("core",),
 }
 
 
